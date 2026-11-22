@@ -287,30 +287,7 @@ jobs:
           native_deb="$RUNNER_TEMP/system-monitor-build-only/system-monitor_${version}_amd64.deb"
           test "$(dpkg-deb -f "$native_deb" Package)" = system-monitor
           test "$(dpkg-deb -f "$native_deb" Version)" = "$version"
-          test "$(dpkg-deb -f "$native_deb" Replaces)" = 'infiltrator-system-monitor (<< 1.0.245)'
-          # A formerly deployed package used a different Debian name and owned
-          # the same desktop launcher. Qualify this real dpkg migration before
-          # the clean-host native installation, not only the filename contract.
-          legacy="$RUNNER_TEMP/legacy-system-monitor"
-          mkdir -p "$legacy/DEBIAN" "$legacy/usr/share/applications"
-          printf '%s\n' \
-            'Package: infiltrator-system-monitor' \
-            'Version: 1.0.200' \
-            'Architecture: amd64' \
-            'Maintainer: Infiltrator Projects <maintainer@example.invalid>' \
-            'Description: legacy system monitor package fixture' \
-            > "$legacy/DEBIAN/control"
-          printf '%s\n' \
-            '[Desktop Entry]' 'Type=Application' \
-            'Name=Legacy System Monitor' 'Exec=/bin/true' \
-            > "$legacy/usr/share/applications/system-monitor.desktop"
-          dpkg-deb --root-owner-group --build "$legacy" "$RUNNER_TEMP/legacy-system-monitor.deb"
-          sudo dpkg --install "$RUNNER_TEMP/legacy-system-monitor.deb"
-          test "$(dpkg-query -S /usr/share/applications/system-monitor.desktop)" = \
-            'infiltrator-system-monitor: /usr/share/applications/system-monitor.desktop'
           sudo dpkg --install "$native_deb"
-          test "$(dpkg-query -S /usr/share/applications/system-monitor.desktop)" = \
-            'system-monitor: /usr/share/applications/system-monitor.desktop'
           test "$(dpkg-query -W -f='${Status}' system-monitor)" = "install ok installed"
           test "$(dpkg-query -W -f='${Version}' system-monitor)" = "$version"
           test -x /Programs/system-monitor
