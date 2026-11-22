@@ -625,6 +625,7 @@ int main(int argc, char **argv)
         "Architecture: %s\n"
         "Maintainer: Shannon Smith <The-First-Infiltrator@users.noreply.github.com>\n"
         "Homepage: https://github.com/Infiltrator-Projects/System-Monitor\n"
+        "Replaces: infiltrator-system-monitor (<< 1.0.245)\n"
         "Depends: libc6 (>= %u.%u), ca-certificates, fontconfig, xz-utils, "
         "curl | wget, libgtk-3-0 (>= 3.22) | libgtk-3-0t64 (>= 3.22)\n"
         "Description: native GTK system and hardware monitor for Linux\n"
