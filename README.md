@@ -63,3 +63,5 @@ Shannon Smith-owned System Monitor source, documentation and application artwork
 ### Native Linux installation path
 
 System Monitor installs its Linux executable at `/Programs/system-monitor`. The Debian package and hardware-native installer establish the InfiltratorOS native filesystem skeleton when needed and add `/System/Commands:/Programs` to future login-shell PATHs. No System Monitor executable or compatibility link is installed under `/usr/bin`, and the desktop launcher uses the absolute native path.
+
+The Debian package includes a verified compressed font seed so configuration does not require Internet access once its Debian dependencies are present. Package creation retrieves any missing pinned font assets, but the installed machine-wide font cache remains shared.

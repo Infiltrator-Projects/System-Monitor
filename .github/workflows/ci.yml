@@ -216,6 +216,11 @@ jobs:
           helper="$tmp/root/usr/lib/system-monitor/ensure-extended-fonts"
           test -x "$helper"
           cmp "support/installer/ensure-extended-fonts.sh" "$helper"
+          mkdir "$tmp/font-seed"
+          tar -xJf "$tmp/root/usr/lib/system-monitor/font-seed.tar.xz" -C "$tmp/font-seed"
+          awk 'length($1)==64 && $2 ~ /\\.ttf$/ { print $1 "  " $2 }' "$helper" > "$tmp/fonts.sha256"
+          test "$(wc -l < "$tmp/fonts.sha256")" -eq 23
+          (cd "$tmp/font-seed" && sha256sum -c "$tmp/fonts.sha256")
           test ! -e "$tmp/root/usr/lib/system-monitor/ensure-native-fonts"
           test ! -e "$tmp/root/usr/share/fonts/truetype/system-monitor"
           changelog="$tmp/root/usr/share/doc/system-monitor/changelog.gz"
@@ -287,7 +292,8 @@ jobs:
           native_deb="$RUNNER_TEMP/system-monitor-build-only/system-monitor_${version}_amd64.deb"
           test "$(dpkg-deb -f "$native_deb" Package)" = system-monitor
           test "$(dpkg-deb -f "$native_deb" Version)" = "$version"
-          sudo dpkg --install "$native_deb"
+          # First configuration must work on a fresh host with no network.
+          sudo unshare -n dpkg --install "$native_deb"
           test "$(dpkg-query -W -f='${Status}' system-monitor)" = "install ok installed"
           test "$(dpkg-query -W -f='${Version}' system-monitor)" = "$version"
           test -x /Programs/system-monitor

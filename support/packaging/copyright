@@ -18,7 +18,8 @@ License: GPL-3+
  On Debian systems, the complete text of the GNU General Public License version
  3 is available in /usr/share/common-licenses/GPL-3.
 
-Files: support/resources/fonts/mb_corpo_a_title_cond_regular.ttf
+Files: usr/lib/system-monitor/font-seed.tar.xz
+       support/resources/fonts/mb_corpo_a_title_cond_regular.ttf
        support/resources/fonts/mb_corpo_s_title_regular.ttf
        support/resources/fonts/mb_corpo_s_title_bold.ttf
 Copyright: 2019 Daimler AG

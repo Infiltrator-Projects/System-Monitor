@@ -94,6 +94,7 @@ typedef struct {
     LsmWindowsProcessRuntime process_runtime;
     LsmProcessInfo *processes;
     size_t process_count;
+    bool process_list_current;
     LsmTabIndex active_page;
     LsmPageType active_performance_item;
     size_t active_performance_index;
@@ -2339,7 +2340,7 @@ static void refresh_processes(LsmWindowsUiState *state)
 
     const LsmProcessInfo *previous = state->processes;
     const size_t previous_count = state->process_count;
-    bool same_structure = previous_count == count;
+    bool same_structure = state->process_list_current && previous_count == count;
     if (same_structure) {
         for (size_t index = 0U; index < count; index++) {
             if (previous[index].pid != processes[index].pid ||
@@ -2463,6 +2464,7 @@ static void refresh_processes(LsmWindowsUiState *state)
     lsm_process_list_free(state->processes);
     state->processes = processes;
     state->process_count = count;
+    state->process_list_current = true;
 
     wchar_t status[160];
     (void)swprintf(
@@ -2483,6 +2485,7 @@ static void refresh_overview_processes(LsmWindowsUiState *state)
     lsm_process_list_free(state->processes);
     state->processes = processes;
     state->process_count = count;
+    state->process_list_current = false;
 }
 
 static void set_performance_status(LsmWindowsUiState *state)
@@ -2854,7 +2857,8 @@ static void apply_titlebar_theme(LsmWindowsUiState *state)
  * message loop, which may deliver another asynchronous refresh. */
 static void windows_process_menu(LsmWindowsUiState *state, int row, POINT point)
 {
-    if (!state || row < 0 || !state->process_list) return;
+    if (!state || row < 0 || !state->process_list ||
+        !state->process_list_current) return;
     LVITEMW item = {0};
     item.mask = LVIF_PARAM;
     item.iItem = row;

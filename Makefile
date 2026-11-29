@@ -720,7 +720,7 @@ native-installer: common-check $(NATIVE_INSTALLER_BUILDER)
 		source_revision=$(git rev-parse --verify HEAD); \
 		common_revision=$(git rev-parse --verify HEAD:src/infiltratr-common); \
 		for item in "System-Monitor:$source_revision:source" "Libraries:$common_revision:common"; do \
-			repo=${item%%:*}; rest=${item#*:}; revision=${rest%%:*}; name=${rest#*:}; \
+			repo=$${item%%:*}; rest=$${item#*:}; revision=$${rest%%:*}; name=$${rest#*:}; \
 			curl --fail --show-error --location --proto '=https' --proto-redir '=https' \
 				--connect-timeout 20 --max-time 180 --retry 3 \
 				"https://codeload.github.com/Infiltrator-Projects/$repo/tar.gz/$revision" \
@@ -849,6 +849,7 @@ deb: $(TARGET) $(DEB_PACKAGE_BUILDER) $(BUILD_INFO) $(FONT_STAMP)
 	grep -q 'Programs/system-monitor$$' $(BUILD_DIR)/deb-contents.txt
 	grep -q 'etc/profile.d/91-infiltrator-system-monitor-path.sh$$' $(BUILD_DIR)/deb-contents.txt
 	grep -q 'usr/lib/system-monitor/ensure-extended-fonts$$' $(BUILD_DIR)/deb-contents.txt
+	grep -q 'usr/lib/system-monitor/font-seed.tar.xz$$' $(BUILD_DIR)/deb-contents.txt
 	@for dir in Programs System/Commands System/Libraries System/Devices System/Filesystems System/Kernel/Images System/Kernel/Modules System/Kernel/Firmware System/Resources/Calendars System/Resources/Clocks System/Resources/Fonts System/Resources/Locales System/Resources/Icons System/Resources/Themes System/Preferences Users Volumes Temporary; do \
 		grep -q "$$dir/$$" $(BUILD_DIR)/deb-contents.txt || exit 1; \
 	done

@@ -219,3 +219,7 @@ The native backend probe creates a disposable child process, verifies that a sta
 ## Native source archive integrity
 
 Release generation retrieves the exact parent and Common archives from GitHub codeload, records their SHA-256 digests in the small native installer, and requires successful independent verification before extracting or executing either archive. Missing or malformed digests prevent generator output. The offline installer regression generates deterministic fixtures and rejects a structurally valid tar archive with the wrong digest. An upstream byte-level archive regeneration requires a newly qualified installer; the installer never falls back to an unverified download.
+
+## Offline Debian font provisioning
+
+Package assembly uses the existing pinned font manifest and shared helper to prepare a verified 23-face seed. The package owns the deterministic compressed transport, not the shared font cache. Configuration extracts into a private temporary directory, verifies all 23 hashes before invoking the original helper, then removes the temporary seed. Release qualification verifies the archived seed and installs the native Debian package in a fresh network namespace with no external network access. Package assembly may retrieve missing font assets; ordinary build and regression targets do not.

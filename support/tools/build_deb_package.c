@@ -424,6 +424,63 @@ static void write_staged(const char *relative, mode_t mode, const char *text)
     write_text(destination, mode, text);
 }
 
+/* Prepare the complete verified offline seed using the existing shared
+ * font manifest and helper. The package owns only the compressed transport,
+ * never the registered machine-wide font files. */
+static void stage_font_seed(time_t epoch)
+{
+    char absolute_root[PATH_MAX];
+    if (!realpath(stage_root, absolute_root))
+        fail("resolve package staging root: %s", strerror(errno));
+    char seed_root[PATH_MAX];
+    if (!join_path(seed_root, sizeof(seed_root), absolute_root, "font-seed-work"))
+        fail("font seed staging path is too long");
+    make_directories(seed_root, 0700);
+    const char *local_seed = "/System/Resources/Fonts";
+    struct stat status;
+    if (stat(local_seed, &status) != 0 || !S_ISDIR(status.st_mode))
+        local_seed = "/usr/lib/infiltratoros/font-seed";
+    if (setenv("INFILTRATR_NATIVE_ROOT", seed_root, 1) != 0 ||
+        setenv("INFILTRATR_EXTENDED_FONT_SOURCE_DIR", local_seed, 1) != 0)
+        fail("configure font seed staging: %s", strerror(errno));
+
+    char helper[] = "support/installer/ensure-extended-fonts.sh";
+    char *helper_arguments[] = {helper, NULL};
+    const int verified = run_process(helper, helper_arguments, -1);
+    if (unsetenv("INFILTRATR_NATIVE_ROOT") != 0 ||
+        unsetenv("INFILTRATR_EXTENDED_FONT_SOURCE_DIR") != 0)
+        fail("clear font seed staging environment: %s", strerror(errno));
+    if (verified != 0) fail("verified font seed preparation failed: %d", verified);
+
+    char font_directory[PATH_MAX];
+    if (!join_path(font_directory, sizeof(font_directory), seed_root,
+                   "System/Resources/Fonts"))
+        fail("font seed directory is too long");
+    char archive_path[PATH_MAX];
+    stage_path(archive_path, sizeof(archive_path),
+               "usr/lib/system-monitor/font-seed.tar.xz");
+    char tar_path[PATH_MAX];
+    if (!find_trusted_system_executable("tar", tar_path, sizeof(tar_path)))
+        fail("tar is required to build the offline font seed");
+    char mtime[48];
+    const int written = snprintf(mtime, sizeof(mtime), "--mtime=@%lld",
+                                 (long long)epoch);
+    if (written < 0 || (size_t)written >= sizeof(mtime))
+        fail("font seed timestamp is too long");
+    char create[] = "-cJf", sort[] = "--sort=name", owner[] = "--owner=0";
+    char group[] = "--group=0", numeric[] = "--numeric-owner";
+    char mode[] = "--mode=u+rw,go+r,go-w", format[] = "--format=ustar";
+    char directory[] = "-C", contents[] = ".";
+    char *arguments[] = {tar_path, create, archive_path, sort, mtime, owner,
+                         group, numeric, mode, format, directory,
+                         font_directory, contents, NULL};
+    const int result = run_process(tar_path, arguments, -1);
+    if (result != 0) fail("offline font seed archive failed: %d", result);
+    if (chmod(archive_path, 0644) != 0)
+        fail("font seed permissions: %s", strerror(errno));
+    remove_tree(seed_root);
+}
+
 static void format_debian_date(time_t epoch, char *destination, size_t size)
 {
     static const char *weekdays[] = {
@@ -578,6 +635,7 @@ int main(int argc, char **argv)
         fail("pinned Common extended font bootstrap is missing");
     copy_staged(extended_font_bootstrap,
                 "usr/lib/system-monitor/ensure-extended-fonts", 0755);
+    stage_font_seed(epoch);
 
     /* The desktop and package share one canonical icon name. Linux Mint
      * Software Manager also reads the app-install icon owned by this package. */
@@ -642,7 +700,13 @@ int main(int argc, char **argv)
     const char postinst[] =
         "#!/bin/sh\n"
         "set -e\n"
-        "/usr/lib/system-monitor/ensure-extended-fonts\n"
+        "seed=$(mktemp -d)\n"
+        "trap 'rm -rf -- \"$seed\"' EXIT\n"
+        "tar -xJf /usr/lib/system-monitor/font-seed.tar.xz --no-same-owner -C \"$seed\"\n"
+        "manifest=$(awk 'length($1)==64 && $2 ~ /\\.ttf$/ { print $1 \"  \" $2 }' /usr/lib/system-monitor/ensure-extended-fonts)\n"
+        "test \"$(printf '%s\\n' \"$manifest\" | wc -l)\" -eq 23\n"
+        "(cd \"$seed\" && printf '%s\\n' \"$manifest\" | sha256sum -c - >/dev/null)\n"
+        "INFILTRATR_EXTENDED_FONT_SOURCE_DIR=\"$seed\" /usr/lib/system-monitor/ensure-extended-fonts\n"
         "/Programs/system-monitor --install-capability || "
         "echo 'Warning: Bluetooth per-device traffic capture is unavailable; "
         "could not apply CAP_NET_RAW.' >&2\n"
