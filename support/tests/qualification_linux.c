@@ -409,14 +409,21 @@ static bool persistence_contract(void)
     LsmProcessRecorder *recorder = lsm_process_recorder_create(recording, &error_code);
     REQUIRE(recorder != NULL);
     LsmProcessInfo row = {.pid = 42U, .instance_id = 123U,
-        .cpu_percent = 25.0, .memory_percent = 2.0};
-    (void)snprintf(row.name, sizeof(row.name), "%s", "Recorded process");
+        .cpu_percent = 25.0, .memory_percent = 2.0,
+        .rss_bytes = 1048576U, .read_bytes = 8192U,
+        .write_bytes = 4096U, .threads = 3U};
     REQUIRE(lsm_process_recorder_append(recorder, &row));
     lsm_process_recorder_stop(recorder);
     REQUIRE(g_file_get_contents(recording, &data, NULL, NULL));
-    REQUIRE(strstr(data, "Recorded process") != NULL);
-    const char *second_line = strchr(data, '\n');
-    REQUIRE(second_line != NULL && second_line[1] != '\0');
+    const char expected_header[] =
+        "timestamp,pid,cpu_percent,memory_percent,rss_bytes,"
+        "read_bytes,write_bytes,threads\n";
+    REQUIRE(strncmp(data, expected_header, sizeof(expected_header) - 1U) == 0);
+    const char *second_line = data + sizeof(expected_header) - 1U;
+    REQUIRE(second_line[0] != '\0');
+    const char *columns = strchr(second_line, ',');
+    REQUIRE(columns != NULL && columns > second_line);
+    REQUIRE(strcmp(columns, ",42,25.000,2.000,1048576,8192,4096,3\n") == 0);
     double cpu_value = 0.0, memory_value = 0.0;
     REQUIRE(lsm_process_recorder_parse_metrics(second_line + 1U,
                                                 &cpu_value, &memory_value));
