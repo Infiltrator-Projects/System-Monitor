@@ -12,6 +12,11 @@
 #include "disk_accounting.h"
 #include "filesystem_inventory.h"
 #include "memory_accounting.h"
+#include "history_persistence.h"
+#include "process_recorder.h"
+#include "sample_history.h"
+#include "thermal_policy.h"
+#include "gpu_metrics.h"
 #include "monitor_platform.h"
 #include "pressure.h"
 #include "process_backend.h"
@@ -342,6 +347,135 @@ static bool filesystem_contract(void)
     return true;
 }
 
+static bool persistence_contract(void)
+{
+    char history[1024], snapshot[1024], recording[1024];
+    REQUIRE(path_for(history, sizeof(history), "history.tsv"));
+    REQUIRE(path_for(snapshot, sizeof(snapshot), "system.txt"));
+    REQUIRE(path_for(recording, sizeof(recording), "recording.csv"));
+    struct LsmHistorySaveCoordinator *coordinator =
+        lsm_history_persistence_coordinator_create();
+    REQUIRE(coordinator != NULL);
+    LsmHistoryPersistenceRecord record = {
+        .key = "original", .name = "Original application", .user = "test",
+        .identity = "identity", .cpu_seconds = 12.0, .active_seconds = 30.0,
+        .first_seen = 100, .last_seen = 200
+    };
+    LsmHistorySaveRequest *old = lsm_history_persistence_request_create(
+        coordinator, fixture_root, history, &record, 1U, 1U);
+    record.name = "Replacement application";
+    LsmHistorySaveRequest *latest = lsm_history_persistence_request_create(
+        coordinator, fixture_root, history, &record, 1U, 2U);
+    REQUIRE(old != NULL && latest != NULL);
+    lsm_history_persistence_note_scheduled(coordinator, 2U);
+    bool written = false;
+    REQUIRE(lsm_history_persistence_request_write(latest, &written) == 0 && written);
+    written = true;
+    REQUIRE(lsm_history_persistence_request_write(old, &written) == 0 && !written);
+    REQUIRE(lsm_history_persistence_latest_written(coordinator) == 2U);
+    char *data = NULL;
+    REQUIRE(g_file_get_contents(history, &data, NULL, NULL));
+    REQUIRE(strstr(data, "Replacement application") != NULL);
+    REQUIRE(strstr(data, "Original application") == NULL);
+    g_free(data);
+    lsm_history_persistence_request_free(old);
+    lsm_history_persistence_request_free(latest);
+    lsm_history_persistence_coordinator_release(coordinator);
+
+    LsmSampleHistory samples;
+    lsm_sample_history_init(&samples);
+    for (size_t i = 0U; i < LSM_HISTORY_LENGTH + 10U; i++)
+        lsm_sample_history_push(&samples, (double)i, true);
+    REQUIRE(samples.count == LSM_HISTORY_LENGTH);
+    REQUIRE(approximately(lsm_sample_history_get(&samples, 0U), 10.0));
+    REQUIRE(approximately(lsm_sample_history_get(&samples, LSM_HISTORY_LENGTH - 1U),
+                          (double)(LSM_HISTORY_LENGTH + 9U)));
+    lsm_sample_history_push(&samples, NAN, true);
+    REQUIRE(!lsm_sample_history_is_valid(&samples, LSM_HISTORY_LENGTH - 1U));
+
+    LsmMonitor *monitor = calloc(1U, sizeof(*monitor));
+    REQUIRE(monitor != NULL);
+    monitor->memory.total_bytes = 1024U * 1024U;
+    LsmSystemSnapshotView view = {.monitor = monitor};
+    char error[256];
+    REQUIRE(lsm_system_snapshot_write_view(&view, snapshot, error, sizeof(error)));
+    REQUIRE(g_file_get_contents(snapshot, &data, NULL, NULL));
+    REQUIRE(strlen(data) > 0U);
+    g_free(data);
+    free(monitor);
+
+    int error_code = 0;
+    LsmProcessRecorder *recorder = lsm_process_recorder_create(recording, &error_code);
+    REQUIRE(recorder != NULL);
+    LsmProcessInfo row = {.pid = 42U, .instance_id = 123U,
+        .cpu_percent = 25.0, .memory_percent = 2.0};
+    (void)snprintf(row.name, sizeof(row.name), "%s", "Recorded process");
+    REQUIRE(lsm_process_recorder_append(recorder, &row));
+    lsm_process_recorder_stop(recorder);
+    REQUIRE(g_file_get_contents(recording, &data, NULL, NULL));
+    REQUIRE(strlen(data) > 0U);
+    g_free(data);
+    return true;
+}
+
+static bool startup_contract(void)
+{
+    char system[1024], directory[1024];
+    REQUIRE(path_for(system, sizeof(system), "system"));
+    REQUIRE(path_for(directory, sizeof(directory), "system/autostart"));
+    REQUIRE(mkdir(system, 0700) == 0 && mkdir(directory, 0700) == 0);
+    const char *original = "[Desktop Entry]\nType=Application\nName=Qualification\n"
+        "Exec=/bin/true\nHidden=false\n";
+    REQUIRE(write_fixture("system/autostart/qualification.desktop", original));
+    REQUIRE(setenv("XDG_CONFIG_DIRS", system, 1) == 0);
+    LsmStartupEntry *entries = NULL;
+    size_t count = 0U;
+    REQUIRE(lsm_startup_backend_collect(&entries, &count));
+    REQUIRE(count == 1U && entries[0].enabled && !entries[0].user_entry);
+    LsmStartupEntry entry = entries[0];
+    lsm_startup_backend_free(entries);
+    GError *error = NULL;
+    REQUIRE(lsm_startup_backend_set_enabled(entry.id, entry.source_identity,
+                                           entry.origin_identity, false, &error));
+    REQUIRE(error == NULL);
+    REQUIRE(lsm_startup_backend_collect(&entries, &count));
+    REQUIRE(count == 1U && !entries[0].enabled && entries[0].user_entry);
+    entry = entries[0];
+    lsm_startup_backend_free(entries);
+    REQUIRE(lsm_startup_backend_set_enabled(entry.id, entry.source_identity,
+                                           entry.origin_identity, true, &error));
+    REQUIRE(lsm_startup_backend_collect(&entries, &count));
+    REQUIRE(count == 1U && entries[0].enabled);
+    lsm_startup_backend_free(entries);
+    char path[1024], *contents = NULL;
+    REQUIRE(path_for(path, sizeof(path), "system/autostart/qualification.desktop"));
+    REQUIRE(g_file_get_contents(path, &contents, NULL, NULL));
+    REQUIRE(strcmp(original, contents) == 0);
+    g_free(contents);
+    REQUIRE(!lsm_startup_backend_set_enabled("../escape.desktop",
+        entry.source_identity, entry.origin_identity, false, &error));
+    if (error) g_error_free(error);
+    REQUIRE(unsetenv("XDG_CONFIG_DIRS") == 0);
+    return true;
+}
+
+static bool capability_contract(void)
+{
+    LsmCpuInfo cpu = {.temperature_critical_available = true,
+        .temperature_critical_c = 50.0};
+    LsmThermalPolicy policy;
+    REQUIRE(lsm_cpu_thermal_policy(&cpu, &policy));
+    REQUIRE(policy.warning_c < policy.fault_c);
+    REQUIRE(approximately(policy.fault_c, 50.0));
+    LsmGpuInfo gpu = {0};
+    REQUIRE(!lsm_gpu_metric_available(&gpu, LSM_GPU_METRIC_OVERALL));
+    gpu.utilization_available = true;
+    gpu.utilization_percent = 0.0;
+    REQUIRE(lsm_gpu_metric_available(&gpu, LSM_GPU_METRIC_OVERALL));
+    REQUIRE(approximately(lsm_gpu_metric_value(&gpu, LSM_GPU_METRIC_OVERALL), 0.0));
+    return true;
+}
+
 static bool scanner_contract(void)
 {
     for (unsigned cycle = 0U; cycle < 8U; cycle++) {
@@ -429,7 +563,10 @@ int main(int argc, char **argv)
         {"real process identity, control, reversible policy and export", process_contract},
         {"mount inventory, local capacity and blocked-provider recovery", filesystem_contract},
         {"concurrent process-worker lifetime", scanner_contract},
-        {"real GTK page navigation and shutdown", gui_contract}
+        {"real GTK page navigation and shutdown", gui_contract},
+        {"history, snapshot and recording persistence", persistence_contract},
+        {"XDG startup round trip and write containment", startup_contract},
+        {"thermal and GPU availability policy", capability_contract}
     };
     unsigned failures = 0U, executed = 0U;
     for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {

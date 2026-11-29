@@ -182,3 +182,21 @@ Invoke-Checked -Command $gcc -Arguments $probeArguments `
     -FailureMessage 'Windows backend probe compile failed'
 Invoke-Checked -Command $backendProbe -Arguments @() `
     -FailureMessage 'Windows backend topology probe failed'
+
+
+$qualification = Join-Path $buildDir 'qualification-windows.exe'
+$qualificationArguments = @(
+    '-std=c17', '-O2', '-D_WIN32_WINNT=0x0601'
+) + $warningArguments + $includeArguments + @(
+    'support/tests/qualification_windows.c',
+    'src/monitor_backend_windows.c',
+    'src/process_backend_windows.c',
+    'src/windows_process_runtime.c',
+    $commonLibrary
+) + $backendLibraries + @(
+    '-static-libgcc', '-o', $qualification
+)
+Invoke-Checked -Command $gcc -Arguments $qualificationArguments `
+    -FailureMessage 'Windows production qualification compile failed'
+Invoke-Checked -Command $qualification -Arguments @() `
+    -FailureMessage 'Windows production qualification failed'
