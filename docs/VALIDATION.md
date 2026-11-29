@@ -227,3 +227,9 @@ Package assembly uses the existing pinned font manifest and shared helper to pre
 ## Bounded filesystem capacity sampling
 
 Mount membership is validated before any capacity work is scheduled. Local and potentially remote or userspace mounts have independent detached-worker quotas and monotonic 350 ms collection deadlines. Timed-out records retain their identity but show unavailable capacity; a blocked worker cannot write into a retired caller snapshot, consume an unlimited thread count, or repeatedly occupy new slots for the same mount identity. The storage regression injects a deliberately blocked network reader, confirms local capacity and mount membership remain available, checks in-flight deduplication across refreshes, then releases the reader and requires capacity recovery.
+
+## Replacement qualification programme
+
+The new outcome-oriented programme is developed independently of the retired smoke-test design. During migration both gates are mandatory: the previous suite is not deleted until equivalent replacement contracts have been implemented and qualified. The new harness links the actual product objects, uses the real GTK toolkit, runs controlled native operations only on disposable children, and fails on incorrect observed outcomes. Its worker mode is suitable for sanitizer and race qualification. Test-only production state and permissions are not fabricated.
+
+Required final coverage includes Linux and Windows telemetry accuracy, all supported process operations and permission boundaries, service/startup/session operations in isolated environments, history/export/snapshot persistence, full interactive page and theme behaviour, hardware-provider capability/error injection, repeatable install and uninstall, package integrity, and sustained workload/resource use. Unsupported platform features are recorded separately from passes. No completeness claim follows from a green build alone.

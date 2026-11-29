@@ -133,6 +133,9 @@ jobs:
           ulimit -s 65536
           REQUIRE_I386=1 make check
 
+      - name: Qualify production contracts independently
+        run: make -j2 qualification-check qualification-gui
+
       - name: Verify with sanitizers
         run: |
           ulimit -s 65536

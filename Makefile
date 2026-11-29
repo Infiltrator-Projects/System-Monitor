@@ -902,3 +902,18 @@ dist: common-check clean
 
 release: deb native-installer
 	@echo "Release artifacts created: $(DEB_OUTPUT), system-monitor-$(VERSION)-native-installer.run"
+
+
+# New outcome-oriented qualification; link exactly the production objects,
+# excluding only the executable entry point. No substitute GTK headers.
+QUALIFICATION_OBJECTS := $(filter-out $(BUILD_DIR)/main.o,$(OBJECTS))
+.PHONY: qualification-check qualification-workers qualification-gui
+$(BUILD_DIR)/qualification-linux: support/tests/qualification_linux.c $(QUALIFICATION_OBJECTS) $(INFILTRATR_COMMON_ARCHIVE) $(FONT_STAMP)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_WARNINGS) -c $< -o $(BUILD_DIR)/qualification-linux.o
+	$(APP_LINKER) $(BUILD_DIR)/qualification-linux.o $(QUALIFICATION_OBJECTS) $(INFILTRATR_COMMON_ARCHIVE) $(LDFLAGS) $(LDLIBS) -o $@
+qualification-check: $(BUILD_DIR)/qualification-linux
+	timeout 90s ./$(BUILD_DIR)/qualification-linux
+qualification-workers: $(BUILD_DIR)/qualification-linux
+	timeout 90s ./$(BUILD_DIR)/qualification-linux --workers
+qualification-gui: $(BUILD_DIR)/qualification-linux
+	timeout 90s xvfb-run -a -s '-screen 0 1024x768x24' ./$(BUILD_DIR)/qualification-linux --gui

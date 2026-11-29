@@ -1,0 +1,454 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/**
+ * @file qualification_linux.c
+ * @brief Independent production-contract qualification against native Linux.
+ * @author Shannon Smith
+ * @copyright Copyright (c) 2000-2026 Shannon Smith
+ * @license GPL-3.0-or-later
+ */
+#include "app.h"
+#include "app_presentation_context.h"
+#include "cpu_accounting.h"
+#include "disk_accounting.h"
+#include "filesystem_inventory.h"
+#include "memory_accounting.h"
+#include "monitor_platform.h"
+#include "pressure.h"
+#include "process_backend.h"
+#include "process_export.h"
+#include "process_scanner.h"
+#include "startup_backend.h"
+#include "system_snapshot.h"
+
+#include <errno.h>
+#include <math.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define REQUIRE(expression) do { \
+    if (!(expression)) { \
+        fprintf(stderr, "%s:%d: %s failed\n", __func__, __LINE__, #expression); \
+        return false; \
+    } \
+} while (0)
+
+static char fixture_root[512];
+static pid_t disposable_child = -1;
+static atomic_bool hold_remote;
+static atomic_uint remote_calls;
+
+static bool path_for(char *out, size_t capacity, const char *name)
+{
+    const int length = snprintf(out, capacity, "%s/%s", fixture_root, name);
+    return length > 0 && (size_t)length < capacity;
+}
+
+static bool write_fixture(const char *name, const char *body)
+{
+    char path[1024];
+    if (!path_for(path, sizeof(path), name)) return false;
+    return g_file_set_contents(path, body, -1, NULL) != FALSE;
+}
+
+static double monotonic_seconds(void)
+{
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return NAN;
+    return (double)now.tv_sec + (double)now.tv_nsec / 1e9;
+}
+
+static void settle(unsigned milliseconds)
+{
+    const struct timespec wait = {
+        (time_t)(milliseconds / 1000U),
+        (long)(milliseconds % 1000U) * 1000000L
+    };
+    (void)nanosleep(&wait, NULL);
+}
+
+static bool approximately(double value, double expected)
+{
+    return isfinite(value) && fabs(value - expected) < 0.001;
+}
+
+static bool percent(double value)
+{
+    return isfinite(value) && value >= 0.0 && value <= 100.0;
+}
+
+static bool accounting_contract(void)
+{
+    LsmCpuAccountingSample sample = {0};
+    LsmCpuAccountingState state = {0};
+    LsmCpuInfo cpu = {.logical_cores = 1U};
+    REQUIRE(lsm_cpu_accounting_parse(
+        "cpu 100 0 20 880 0 0 0 0 50 0\ncpu0 100 0 20 880 0 0 0 0\n", &sample));
+    REQUIRE(sample.cpus[0].total == 1000U);
+    lsm_cpu_accounting_apply(&cpu, &state, &sample, true, 1.0);
+    REQUIRE(!cpu.usage_available);
+    REQUIRE(lsm_cpu_accounting_parse(
+        "cpu 130 0 30 940 0 0 0 0 60 0\ncpu0 130 0 30 940 0 0 0 0\n", &sample));
+    lsm_cpu_accounting_apply(&cpu, &state, &sample, false, 1.0);
+    REQUIRE(cpu.usage_available && approximately(cpu.usage_percent, 40.0));
+    REQUIRE(approximately(cpu.user_percent, 30.0));
+    REQUIRE(approximately(cpu.kernel_percent, 10.0));
+    REQUIRE(approximately(cpu.core_usage[0], 40.0));
+    REQUIRE(lsm_cpu_accounting_parse("cpu 130 0 30 1040\n", &sample));
+    lsm_cpu_accounting_apply(&cpu, &state, &sample, false, 1.0);
+    REQUIRE(cpu.usage_available && approximately(cpu.usage_percent, 0.0));
+    REQUIRE(lsm_cpu_accounting_parse("cpu 1 0 1 8\n", &sample));
+    lsm_cpu_accounting_apply(&cpu, &state, &sample, false, 1.0);
+    REQUIRE(!cpu.usage_available);
+    REQUIRE(!lsm_cpu_accounting_parse("cpu invalid\n", &sample));
+
+    LsmDiskInfo *disk = calloc(1U, sizeof(*disk));
+    REQUIRE(disk != NULL);
+    LsmDiskAccountingState disk_state = {0};
+    LsmDiskCounters counters = {.read_sectors = 100U, .write_sectors = 200U};
+    lsm_disk_accounting_update(disk, &disk_state, &counters, 1.0);
+    REQUIRE(isnan(disk->read_bytes_per_sec));
+    counters.read_sectors += 4096U;
+    counters.write_sectors += 1024U;
+    counters.read_operations += 4U;
+    counters.read_ms += 20U;
+    counters.io_ms += 1000U;
+    lsm_disk_accounting_update(disk, &disk_state, &counters, 2.0);
+    REQUIRE(approximately(disk->read_bytes_per_sec, 1048576.0));
+    REQUIRE(approximately(disk->write_bytes_per_sec, 262144.0));
+    REQUIRE(approximately(disk->read_response_ms, 5.0));
+    REQUIRE(approximately(disk->active_percent, 50.0));
+    counters.read_sectors = 1U;
+    lsm_disk_accounting_update(disk, &disk_state, &counters, 2.0);
+    REQUIRE(isnan(disk->read_bytes_per_sec));
+    free(disk);
+
+    REQUIRE(write_fixture("meminfo",
+        "MemTotal: 8192 kB\nMemAvailable: 3072 kB\nMemFree: 1024 kB\n"
+        "Cached: 100 kB\nSReclaimable: 20 kB\nSwapTotal: 2048 kB\nSwapFree: 1024 kB\n"));
+    char mempath[1024];
+    REQUIRE(path_for(mempath, sizeof(mempath), "meminfo"));
+    LsmMemoryInfo memory = {.total_bytes = 8192U * 1024U};
+    REQUIRE(lsm_memory_accounting_read(mempath, &memory, true));
+    REQUIRE(memory.available_bytes == 3072U * 1024U);
+    REQUIRE(write_fixture("meminfo", "MemTotal: 8192 kB\n"));
+    REQUIRE(!lsm_memory_accounting_read(mempath, &memory, true));
+
+    LsmPressureInfo pressure = {0};
+    REQUIRE(lsm_pressure_parse("some avg10=0.00 avg60=2.00 avg300=4.00 total=123\n",
+                               &pressure));
+    REQUIRE(pressure.available && !pressure.full_available);
+    REQUIRE(approximately(pressure.some_avg10, 0.0) && pressure.some_total_us == 123U);
+    REQUIRE(!lsm_pressure_parse("some avg10=NaN avg60=2 avg300=4 total=123\n",
+                                &pressure));
+    return true;
+}
+
+static bool live_monitor_contract(void)
+{
+    LsmMonitor *monitor = calloc(1U, sizeof(*monitor));
+    REQUIRE(monitor != NULL);
+    REQUIRE(lsm_monitor_platform_init(monitor));
+    const double deadline = monotonic_seconds() + 12.0;
+    while (monitor->sample_generation < 2U && monotonic_seconds() < deadline) {
+        REQUIRE(lsm_monitor_platform_update(monitor));
+        settle(100U);
+    }
+    REQUIRE(monitor->sample_generation >= 2U);
+    REQUIRE(monitor->cpu.logical_cores > 0U);
+    REQUIRE(monitor->memory.total_bytes > 0U);
+    REQUIRE(monitor->memory.available_bytes <= monitor->memory.total_bytes);
+    REQUIRE(monitor->memory.used_bytes ==
+            monitor->memory.total_bytes - monitor->memory.available_bytes);
+    REQUIRE(percent(monitor->memory.usage_percent));
+    REQUIRE(!monitor->cpu.usage_available || percent(monitor->cpu.usage_percent));
+    REQUIRE(monitor->disk_count <= LSM_MAX_DISKS);
+    REQUIRE(monitor->net_count <= LSM_MAX_NETS);
+    REQUIRE(monitor->gpu_count <= LSM_MAX_GPUS);
+    REQUIRE(monitor->npu_count <= LSM_MAX_NPUS);
+    REQUIRE(monitor->battery_count <= LSM_MAX_BATTERIES);
+    FILE *stream = fopen("/proc/meminfo", "r");
+    REQUIRE(stream != NULL);
+    unsigned long long total_kib = 0U;
+    const int read = fscanf(stream, "MemTotal: %llu kB", &total_kib);
+    REQUIRE(fclose(stream) == 0);
+    REQUIRE(read == 1 && monitor->memory.total_bytes == total_kib * 1024ULL);
+    const uint64_t generation = monitor->sample_generation;
+    lsm_monitor_platform_request_topology_refresh(monitor);
+    REQUIRE(lsm_monitor_platform_update(monitor));
+    REQUIRE(monitor->sample_generation >= generation);
+    lsm_monitor_platform_destroy(monitor);
+    REQUIRE(monitor->backend_state == NULL);
+    free(monitor);
+    return true;
+}
+
+static bool capture_child(LsmProcessInfo *out)
+{
+    LsmProcessBackend *backend = lsm_process_backend_create();
+    REQUIRE(backend != NULL);
+    LsmProcessInfo *rows = NULL;
+    const size_t count = lsm_process_scan(backend, &rows, LSM_PROCESS_SCAN_NONE);
+    bool found = false;
+    for (size_t i = 0U; i < count; i++) {
+        if (rows[i].pid == (LsmProcessId)disposable_child) {
+            *out = rows[i];
+            found = true;
+            break;
+        }
+    }
+    lsm_process_list_free(rows);
+    lsm_process_backend_destroy(backend);
+    return found;
+}
+
+static bool process_contract(void)
+{
+    disposable_child = fork();
+    REQUIRE(disposable_child >= 0);
+    if (disposable_child == 0) {
+        for (;;) pause();
+    }
+    LsmProcessInfo row = {0};
+    REQUIRE(capture_child(&row));
+    REQUIRE(row.instance_id != 0U && row.ppid == (LsmProcessId)getpid());
+    REQUIRE(lsm_process_identity_matches(row.pid, row.instance_id));
+    REQUIRE(!lsm_process_identity_matches(row.pid, row.instance_id + 1U));
+    REQUIRE(!lsm_process_control(row.pid, row.instance_id + 1U,
+                                 LSM_PROCESS_CONTROL_FORCE_TERMINATE));
+    REQUIRE(kill(disposable_child, 0) == 0);
+    REQUIRE(lsm_process_control(row.pid, row.instance_id, LSM_PROCESS_CONTROL_SUSPEND));
+    int status = 0;
+    REQUIRE(waitpid(disposable_child, &status, WUNTRACED) == disposable_child);
+    REQUIRE(WIFSTOPPED(status));
+    REQUIRE(lsm_process_control(row.pid, row.instance_id, LSM_PROCESS_CONTROL_RESUME));
+    REQUIRE(waitpid(disposable_child, &status, WCONTINUED) == disposable_child);
+    REQUIRE(WIFCONTINUED(status));
+    bool affinity[LSM_PROCESS_MAX_CPUS] = {0};
+    const size_t cpus = lsm_process_affinity_get(row.pid, row.instance_id,
+                                               affinity, LSM_PROCESS_MAX_CPUS);
+    REQUIRE(cpus > 0U);
+    REQUIRE(lsm_process_affinity_set(row.pid, row.instance_id, affinity, cpus));
+    errno = 0;
+    const int original = getpriority(PRIO_PROCESS, disposable_child);
+    REQUIRE(errno == 0);
+    REQUIRE(!lsm_process_set_efficiency(row.pid, row.instance_id, false));
+    errno = 0;
+    const bool enabled = lsm_process_set_efficiency(row.pid, row.instance_id, true);
+    const int error = errno;
+    if (enabled) {
+        REQUIRE(lsm_process_set_efficiency(row.pid, row.instance_id, false));
+    } else {
+        REQUIRE(error == EPERM);
+    }
+    errno = 0;
+    REQUIRE(getpriority(PRIO_PROCESS, disposable_child) == original && errno == 0);
+
+    char destination[1024], error_text[256];
+    REQUIRE(path_for(destination, sizeof(destination), "processes.csv"));
+    LsmProcessExportView view = {.processes = &row, .process_count = 1U,
+        .selected_pid = row.pid, .selected_instance_id = row.instance_id};
+    REQUIRE(lsm_process_export_selection_count(&view) == 1U);
+    REQUIRE(lsm_process_export_write_view(&view, destination, error_text, sizeof(error_text)));
+    char *csv = NULL;
+    gsize length = 0U;
+    REQUIRE(g_file_get_contents(destination, &csv, &length, NULL));
+    REQUIRE(length > 0U);
+    char pid_text[32];
+    (void)snprintf(pid_text, sizeof(pid_text), "%llu", (unsigned long long)row.pid);
+    REQUIRE(strstr(csv, pid_text) != NULL);
+    g_free(csv);
+    view.selected_instance_id++;
+    REQUIRE(lsm_process_export_selection_count(&view) == 0U);
+
+    REQUIRE(lsm_process_control(row.pid, row.instance_id, LSM_PROCESS_CONTROL_FORCE_TERMINATE));
+    REQUIRE(waitpid(disposable_child, &status, 0) == disposable_child);
+    disposable_child = -1;
+    REQUIRE(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+    REQUIRE(!lsm_process_identity_matches(row.pid, row.instance_id));
+    return true;
+}
+
+static int capacity_oracle(const char *path, struct statvfs *info)
+{
+    if (strstr(path, "/remote") != NULL) {
+        (void)atomic_fetch_add(&remote_calls, 1U);
+        while (atomic_load(&hold_remote)) settle(5U);
+    }
+    return statvfs(path, info);
+}
+
+static bool filesystem_contract(void)
+{
+    char local[1024], remote[1024], self[1024], records[4096];
+    REQUIRE(path_for(local, sizeof(local), "local"));
+    REQUIRE(path_for(remote, sizeof(remote), "remote"));
+    REQUIRE(path_for(self, sizeof(self), "self"));
+    REQUIRE(mkdir(local, 0700) == 0 && mkdir(remote, 0700) == 0 && mkdir(self, 0700) == 0);
+    int length = snprintf(records, sizeof(records),
+        "10 1 8:1 / %s rw - ext4 /dev/example rw\n"
+        "11 1 0:2 / %s rw - nfs host:/share rw\n", local, remote);
+    REQUIRE(length > 0 && (size_t)length < sizeof(records));
+    REQUIRE(write_fixture("self/mountinfo", records));
+    REQUIRE(setenv("LSM_PROCFS_ROOT", fixture_root, 1) == 0);
+    atomic_store(&hold_remote, true);
+    for (unsigned i = 0U; i < 2U; i++) {
+        LsmFilesystemInfo *rows = NULL;
+        size_t count = 0U;
+        const double before = monotonic_seconds();
+        REQUIRE(lsm_filesystem_inventory_collect_with_reader(&rows, &count, capacity_oracle));
+        REQUIRE(monotonic_seconds() - before < 2.0 && count == 2U);
+        struct statvfs independent;
+        REQUIRE(statvfs(local, &independent) == 0);
+        bool local_ok = false, remote_ok = false;
+        for (size_t j = 0U; j < count; j++) {
+            if (strcmp(rows[j].target, local) == 0)
+                local_ok = rows[j].capacity_available &&
+                    rows[j].total_bytes == (uint64_t)independent.f_blocks *
+                    (uint64_t)(independent.f_frsize ? independent.f_frsize : independent.f_bsize);
+            if (strcmp(rows[j].target, remote) == 0)
+                remote_ok = !rows[j].capacity_available;
+        }
+        lsm_filesystem_inventory_free(rows);
+        REQUIRE(local_ok && remote_ok);
+    }
+    REQUIRE(atomic_load(&remote_calls) == 1U);
+    atomic_store(&hold_remote, false);
+    bool recovered = false;
+    for (unsigned i = 0U; i < 100U && !recovered; i++) {
+        LsmFilesystemInfo *rows = NULL;
+        size_t count = 0U;
+        REQUIRE(lsm_filesystem_inventory_collect_with_reader(&rows, &count, capacity_oracle));
+        for (size_t j = 0U; j < count; j++)
+            if (strcmp(rows[j].target, remote) == 0)
+                recovered = rows[j].capacity_available;
+        lsm_filesystem_inventory_free(rows);
+        if (!recovered) settle(10U);
+    }
+    REQUIRE(recovered);
+    REQUIRE(write_fixture("self/mountinfo", "corrupt mount record\n"));
+    LsmFilesystemInfo *rows = NULL;
+    size_t count = 10U;
+    REQUIRE(!lsm_filesystem_inventory_collect(&rows, &count));
+    REQUIRE(rows == NULL && count == 0U);
+    REQUIRE(unsetenv("LSM_PROCFS_ROOT") == 0);
+    return true;
+}
+
+static bool scanner_contract(void)
+{
+    for (unsigned cycle = 0U; cycle < 8U; cycle++) {
+        LsmProcessScanner *scanner = lsm_process_scanner_create();
+        REQUIRE(scanner != NULL);
+        for (unsigned burst = 0U; burst < 100U; burst++)
+            REQUIRE(lsm_process_scanner_request(scanner, LSM_PROCESS_SCAN_NONE));
+        LsmProcessInfo *rows = NULL;
+        size_t count = 0U;
+        const double deadline = monotonic_seconds() + 8.0;
+        while (!lsm_process_scanner_take(scanner, &rows, &count) &&
+               monotonic_seconds() < deadline)
+            settle(20U);
+        REQUIRE(rows != NULL && count > 0U);
+        lsm_process_list_free(rows);
+        REQUIRE(lsm_process_scanner_request(scanner, LSM_PROCESS_SCAN_EXECUTABLE));
+        lsm_process_scanner_destroy(scanner);
+    }
+    settle(300U);
+    return true;
+}
+
+static void drain_gui(unsigned milliseconds)
+{
+    const double deadline = monotonic_seconds() + (double)milliseconds / 1000.0;
+    do {
+        while (g_main_context_pending(NULL))
+            (void)g_main_context_iteration(NULL, FALSE);
+        settle(5U);
+    } while (monotonic_seconds() < deadline);
+}
+
+static bool gui_contract(void)
+{
+    REQUIRE(gtk_init_check(NULL, NULL));
+    LsmApp *app = lsm_app_create();
+    REQUIRE(app != NULL);
+    GtkApplication *application = gtk_application_new(
+        "org.infiltrator.Qualification", G_APPLICATION_NON_UNIQUE);
+    REQUIRE(g_application_register(G_APPLICATION(application), NULL, NULL));
+    lsm_app_activate(application, app);
+    drain_gui(400U);
+    GtkWidget *window = lsm_app_presentation_window(app);
+    GtkWidget *book = lsm_app_page_registry_notebook(app);
+    REQUIRE(GTK_IS_WINDOW(window) && GTK_IS_NOTEBOOK(book));
+    REQUIRE(gtk_notebook_get_n_pages(GTK_NOTEBOOK(book)) == LSM_TAB_COUNT);
+    for (unsigned round = 0U; round < 2U; round++) {
+        for (int page = 0; page < LSM_TAB_COUNT; page++) {
+            gtk_notebook_set_current_page(GTK_NOTEBOOK(book), page);
+            drain_gui(150U);
+            REQUIRE(gtk_notebook_get_current_page(GTK_NOTEBOOK(book)) == page);
+            REQUIRE(lsm_app_page_registry_page_built(app, (LsmTabIndex)page));
+            GtkWidget *child = gtk_notebook_get_nth_page(GTK_NOTEBOOK(book), page);
+            REQUIRE(child != NULL && gtk_widget_get_visible(child));
+        }
+    }
+    gtk_window_resize(GTK_WINDOW(window), 900, 650);
+    drain_gui(300U);
+    REQUIRE(gtk_widget_get_allocated_width(window) > 0);
+    REQUIRE(gtk_widget_get_allocated_height(window) > 0);
+    lsm_app_shutdown(app);
+    g_object_unref(application);
+    lsm_app_free(app);
+    return true;
+}
+
+typedef bool (*Contract)(void);
+
+int main(int argc, char **argv)
+{
+    const bool workers_only = argc == 2 && strcmp(argv[1], "--workers") == 0;
+    const bool gui_only = argc == 2 && strcmp(argv[1], "--gui") == 0;
+    if (argc > 2 || (argc == 2 && !workers_only && !gui_only)) return EXIT_FAILURE;
+    char root[] = "/tmp/system-monitor-qualification-XXXXXX";
+    if (!mkdtemp(root)) return EXIT_FAILURE;
+    (void)snprintf(fixture_root, sizeof(fixture_root), "%s", root);
+    char home[1024];
+    if (!path_for(home, sizeof(home), "home") || mkdir(home, 0700) != 0 ||
+        setenv("HOME", home, 1) != 0 || setenv("XDG_CONFIG_HOME", home, 1) != 0 ||
+        setenv("XDG_CACHE_HOME", home, 1) != 0 || setenv("XDG_DATA_HOME", home, 1) != 0)
+        return EXIT_FAILURE;
+    static const struct { const char *name; Contract run; } cases[] = {
+        {"independent counter arithmetic and missing-data semantics", accounting_contract},
+        {"live native telemetry and hardware inventory", live_monitor_contract},
+        {"real process identity, control, reversible policy and export", process_contract},
+        {"mount inventory, local capacity and blocked-provider recovery", filesystem_contract},
+        {"concurrent process-worker lifetime", scanner_contract},
+        {"real GTK page navigation and shutdown", gui_contract}
+    };
+    unsigned failures = 0U, executed = 0U;
+    for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        if (workers_only && i != 3U && i != 4U) continue;
+        if (gui_only && i != 5U) continue;
+        if (!workers_only && !gui_only && i == 5U) continue;
+        const bool okay = cases[i].run();
+        printf("%s: %s\n", okay ? "PASS" : "FAIL", cases[i].name);
+        fflush(stdout);
+        executed++;
+        if (!okay) failures++;
+        atomic_store(&hold_remote, false);
+        if (disposable_child > 0) {
+            (void)kill(disposable_child, SIGKILL);
+            (void)waitpid(disposable_child, NULL, 0);
+            disposable_child = -1;
+        }
+        (void)unsetenv("LSM_PROCFS_ROOT");
+    }
+    printf("Qualification: %u executed, %u failed\n", executed, failures);
+    return executed > 0U && failures == 0U ? EXIT_SUCCESS : EXIT_FAILURE;
+}
