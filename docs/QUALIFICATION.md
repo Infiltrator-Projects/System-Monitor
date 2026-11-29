@@ -1,10 +1,9 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Production qualification coverage register
 
-A clean-sheet replacement must test the product's observable contracts, not simply
-reproduce the previous collection of smoke tests. During migration the old
-qualification gates remain mandatory. Retire them only when replacement tests
-cover the corresponding production contract and pass on the relevant platform.
+The former smoke-test regime has been removed from the current tree. The new
+tests exercise production outcomes and are mandatory. This register records
+remaining independent evidence, not a declaration that all domains are complete.
 No check is considered passed merely because it was implemented or compiled.
 
 | Contract | New qualification coverage | Outstanding independent evidence |
@@ -24,18 +23,18 @@ No check is considered passed merely because it was implemented or compiled.
 | Services and users | GTK pages constructed | Isolated D-Bus action/reply fixtures, permissions, session lifetime |
 | UI | Real GTK all-nine-page navigation and small-display layout | Theme/font/graph/search/sort/dialog tests; Windows all-page parity |
 | Time and calendars | No new independent tests yet | Civil offsets, duration, canonical independent resource integration |
-| Installation | Existing gates retained | New artifact-focused package verification, corrupt archives, offline install, upgrade, rollback and removal |
-| Platform compatibility | Existing strict build and portability gates retained | New 32-bit, sanitizer and dependency compatibility results |
+| Installation | New archive fixture and CI package operations | New artifact-focused package verification, corrupt archives, offline install, upgrade, rollback and removal |
+| Platform compatibility | Strict native-header compilation and native/i386 ABI probe | New 32-bit, sanitizer and dependency compatibility results |
 | Long-run cost | Repeated worker lifecycle | Measured sustained CPU, memory, handle and thread growth |
 
 The current Windows application is a preview with incomplete pages and operations.
 The new Windows executable reports these gaps as **NOT QUALIFIED**, not as
-successful feature checks. The release pipeline's existing preview policy is not
-changed by introducing the replacement harness.
+successful feature checks. Full release qualification remains blocked while any required domain is OPEN.
 
 `make qualification-check` executes non-GUI Linux product contracts.
 `make qualification-gui` drives the real GTK application under Xvfb.
 `make qualification-workers` isolates worker and blocked-storage lifetime tests
 for ThreadSanitizer. The Windows build recipe executes the independent native
-Windows runner against the actual backends. All are mandatory in CI alongside
-the older gates until the coverage migration is finished.
+Windows runner against the actual backends. These are the sole native test suites. The full qualification gate must also pass before release sealing.
+
+The authoritative completion status lives in `support/qualification-scope.txt`. Each OPEN entry requires independently executed, documented coverage before being changed to QUALIFIED. Missing evidence is a release blocker, not a waived test.

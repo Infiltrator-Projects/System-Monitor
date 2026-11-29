@@ -1,0 +1,15 @@
+CPU and per-core topology|OPEN
+Memory and SMBIOS accounting|OPEN
+Physical storage and network workloads|OPEN
+Filesystem mount failure and recovery|OPEN
+GPU/NPU and hardware-provider faults|OPEN
+Battery and Bluetooth/peripheral telemetry|OPEN
+Process identity and full native controls|OPEN
+Worker cancellation and sustained resource limits|OPEN
+History and recording reload and write failures|OPEN
+Startup and application catalogue|OPEN
+Service and user-session isolated native operations|OPEN
+Full interactive GTK and Win32 page behaviour|OPEN
+Clock and calendar independent resources|OPEN
+Offline install, upgrade, removal and artifact integrity|OPEN
+Native Linux/Windows and i386 portability|OPEN

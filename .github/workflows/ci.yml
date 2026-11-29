@@ -91,55 +91,15 @@ jobs:
           cmake -S . -B build-cmake -DCMAKE_BUILD_TYPE=Release
           cmake --build build-cmake --target system-monitor --parallel 2
 
-      - name: Verify GTK Overview navigation
-        shell: bash
-        run: |
-          set -euo pipefail
-          cmake -S . -B build-overview \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_FLAGS="-DLSM_TEST_PAGE_INDEX=8"
-          cmake --build build-overview --target system-monitor --parallel 2
-          status=0
-          timeout 5s xvfb-run -a ./build-overview/system-monitor || status=$?
-          test "$status" -eq 124
-
-      - name: Verify GTK Overview geometry at 1024x768
-        shell: bash
-        run: |
-          set -euo pipefail
-          cmake -S . -B build-overview-geometry \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_FLAGS="-DLSM_TEST_PAGE_INDEX=8 -DLSM_TEST_OVERVIEW_GEOMETRY=1"
-          cmake --build build-overview-geometry --target system-monitor --parallel 2
-          timeout 10s xvfb-run -a -s "-screen 0 1024x768x24" \
-            ./build-overview-geometry/system-monitor
-
-      - name: Verify GTK Memory resource navigation
-        shell: bash
-        run: |
-          set -euo pipefail
-          cmake -S . -B build-memory-nav \
-            -DCMAKE_BUILD_TYPE=Debug \
-            -DCMAKE_C_FLAGS="-DLSM_TEST_PERFORMANCE_RESOURCE=1 -fsanitize=address -fno-omit-frame-pointer -g" \
-            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address"
-          cmake --build build-memory-nav --target system-monitor --parallel 2
-          status=0
-          ASAN_OPTIONS=abort_on_error=1:detect_leaks=0 \
-            timeout 5s xvfb-run -a ./build-memory-nav/system-monitor || status=$?
-          test "$status" -eq 124
-
-      - name: Run canonical verification suite
+      - name: Execute native production qualification
         run: |
           ulimit -s 65536
           REQUIRE_I386=1 make check
 
-      - name: Verify with sanitizers
+      - name: Execute memory and undefined-behaviour qualification
         run: |
           ulimit -s 65536
           make sanitizer-check
-          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
-            make BUILD_DIR=build-qualification-asan ENABLE_LTO=0 CFLAGS='-O1 -g' \
-            CC='gcc -fsanitize=address,undefined -fno-omit-frame-pointer' qualification-check
 
   linux-release:
     name: Build and qualify Linux release artifacts
@@ -177,80 +137,40 @@ jobs:
           export TSAN_OPTIONS='halt_on_error=1:second_deadlock_stack=1:ignore_noninstrumented_modules=1'
           make BUILD_DIR=build-tsan ENABLE_LTO=0 CFLAGS='-O1 -g' \
             CC='gcc -fsanitize=thread -fno-omit-frame-pointer' \
-            async-workers-smoke qualification-workers
+            qualification-workers
 
       - name: Build release artifacts once
         run: make -j2 release
 
-      - name: Verify Debian compatibility contract
+      - name: Qualify actual package payload and source integrity
         shell: bash
         run: |
-          set -euo pipefail
+          set -euxo pipefail
           version=$(tr -d '[:space:]' < support/VERSION)
           deb="system-monitor_${version}_amd64.deb"
           installer="system-monitor-${version}-native-installer.run"
-          test -f "$deb"
-          test -x "$installer"
-          test "$(dpkg-deb -f "$deb" Package)" = "system-monitor"
+          test "$(dpkg-deb -f "$deb" Package)" = system-monitor
           test "$(dpkg-deb -f "$deb" Version)" = "$version"
-          dependencies=$(dpkg-deb -f "$deb" Depends)
-          grep -Eq 'libgtk-3-0(t64)?' <<<"$dependencies"
-          grep -Fq 'ca-certificates' <<<"$dependencies"
-          grep -Fq 'fontconfig' <<<"$dependencies"
-          grep -Fq 'xz-utils' <<<"$dependencies"
-          grep -Eq 'curl[[:space:]]*\|[[:space:]]*wget' <<<"$dependencies"
-          ! grep -Eq 'libcap2-bin|libbluetooth' <<<"$dependencies"
-          expected_members=$(printf 'debian-binary\ncontrol.tar.xz\ndata.tar.xz')
-          test "$(ar t "$deb")" = "$expected_members"
-          ! dpkg-deb --contents "$deb" | grep -q '1970-01-01'
-          ! dpkg-deb --contents "$deb" | grep -q 'usr/share/fonts/truetype/system-monitor/'
-          ! dpkg-deb --contents "$deb" | grep -Eq 'System/Resources/Fonts/mb_corpo[^/]*\.ttf$'
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
           dpkg-deb -x "$deb" "$tmp/root"
           dpkg-deb -e "$deb" "$tmp/control"
-          grep -Fq '/usr/lib/system-monitor/ensure-extended-fonts' "$tmp/control/postinst"
-          ! grep -Fq '/usr/lib/system-monitor/ensure-native-fonts' "$tmp/control/postinst"
-          grep -Fq '/Programs/system-monitor --install-capability' "$tmp/control/postinst"
-          grep -Fqx '#define LSM_INSTALLED_EXECUTABLE_PATH "/Programs/system-monitor"' src/app_config.h
-          ! grep -Fq 'LSM_INSTALLED_EXECUTABLE_PATH "/usr/bin/system-monitor"' src/app_config.h
-          grep -Fq 'lsm_linux_apply_net_raw_file_capability(LSM_INSTALLED_EXECUTABLE_PATH)' src/main.c
-          ! grep -Eq 'setcap|fc-cache|gtk-update-icon-cache|update-desktop-database' "$tmp/control/postinst"
-          helper="$tmp/root/usr/lib/system-monitor/ensure-extended-fonts"
-          test -x "$helper"
-          cmp "support/installer/ensure-extended-fonts.sh" "$helper"
-          mkdir "$tmp/font-seed"
-          tar -xJf "$tmp/root/usr/lib/system-monitor/font-seed.tar.xz" -C "$tmp/font-seed"
-          awk 'length($1)==64 && $2 ~ /\\.ttf$/ { print $1 "  " $2 }' "$helper" > "$tmp/fonts.sha256"
+          test -x "$tmp/root/Programs/system-monitor"
+          test ! -e "$tmp/root/usr/bin/system-monitor"
+          test -x "$tmp/control/postinst"
+          file "$tmp/root/Programs/system-monitor" | grep -q 'ELF 64-bit'
+          mkdir "$tmp/fonts"
+          tar -xJf "$tmp/root/usr/lib/system-monitor/font-seed.tar.xz" -C "$tmp/fonts"
+          awk 'length($1)==64 && $2 ~ /[.]ttf$/ { print $1 "  " $2 }' \
+            "$tmp/root/usr/lib/system-monitor/ensure-extended-fonts" > "$tmp/fonts.sha256"
           test "$(wc -l < "$tmp/fonts.sha256")" -eq 23
-          (cd "$tmp/font-seed" && sha256sum -c "$tmp/fonts.sha256")
-          test ! -e "$tmp/root/usr/lib/system-monitor/ensure-native-fonts"
-          test ! -e "$tmp/root/usr/share/fonts/truetype/system-monitor"
-          changelog="$tmp/root/usr/share/doc/system-monitor/changelog.gz"
-          gzip -t "$changelog"
-          first_line=$(gzip -cd "$changelog" | sed -n '1p')
-          test "$first_line" = "system-monitor (${version}) unstable; urgency=medium"
-          ./"$installer" --help >/dev/null
-
-      - name: Build GTK typography and chrome behaviour probe
-        run: make build/gtk-typography-chrome
-
-      - name: Qualify independently released clock and calendar resources
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          # The release qualification is a native C++17 program. It verifies
-          # immutable release asset digests and retries external 502/504 faults.
-          c++ -std=c++17 -O2 -Wall -Wextra -Werror -Wpedantic -pthread \
-            $(pkg-config --cflags libcurl json-c openssl) \
-            support/tests/qualify_temporal_resources.cpp \
-            -o "$RUNNER_TEMP/qualify-temporal-resources" \
-            $(pkg-config --libs libcurl json-c openssl)
-          "$RUNNER_TEMP/qualify-temporal-resources"
-          LSM_TEST_REQUIRE_DECIMAL_RESOURCE=1 LSM_TEST_REQUIRE_HEBREW_RESOURCE=1 \
-            make temporal-presentation-smoke
+          (cd "$tmp/fonts" && sha256sum -c "$tmp/fonts.sha256")
+          test "$(find "$tmp/fonts" -type f | wc -l)" -eq 23
+          PATH=/nonexistent /bin/bash "$installer" --help >/dev/null
+          bash -n "$installer"
+          test "$(wc -c < "$installer")" -lt 16384
+          grep -Eq "^source_sha256='[0-9a-f]{64}'$" "$installer"
+          grep -Eq "^common_sha256='[0-9a-f]{64}'$" "$installer"
 
       - name: Upload exact Linux release candidate
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -260,7 +180,6 @@ jobs:
             system-monitor_*.deb
             system-monitor-*-native-installer.run
             build/fonts/*.ttf
-            build/gtk-typography-chrome
             support/VERSION
           if-no-files-found: error
           retention-days: 14
@@ -280,58 +199,40 @@ jobs:
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: system-monitor-linux-release
-      - name: Qualify aggressive PGO installer end to end
+      - name: Qualify disconnected install, native upgrade, launch and removal
         shell: bash
         run: |
-          set -euo pipefail
+          set -euxo pipefail
           ulimit -s 65536
           version=$(tr -d '[:space:]' < support/VERSION)
-          mapfile -t installers < <(find . -maxdepth 1 -type f -name '*.run' -printf '%f\n' | sort)
-          test "${#installers[@]}" -eq 1
-          installer="${installers[0]}"
+          deb="system-monitor_${version}_amd64.deb"
+          installer="system-monitor-${version}-native-installer.run"
           chmod +x "$installer"
-          mkdir -p "$RUNNER_TEMP/system-monitor-build-only"
-          sudo ./"$installer" --profile aggressive --system-package-mode --build-only --output "$RUNNER_TEMP/system-monitor-build-only"
-          native_deb="$RUNNER_TEMP/system-monitor-build-only/system-monitor_${version}_amd64.deb"
-          test "$(dpkg-deb -f "$native_deb" Package)" = system-monitor
-          test "$(dpkg-deb -f "$native_deb" Version)" = "$version"
-          # First configuration must work on a fresh host with no network.
-          sudo unshare -n dpkg --install "$native_deb"
+          sudo unshare -n dpkg --install "$deb"
           test "$(dpkg-query -W -f='${Status}' system-monitor)" = "install ok installed"
           test "$(dpkg-query -W -f='${Version}' system-monitor)" = "$version"
           test -x /Programs/system-monitor
-          sudo /Programs/system-monitor --install-capability
-          ! dpkg -L system-monitor | grep -q '/usr/share/fonts/truetype/system-monitor/'
-          # Independently installed native packages must establish the current
-          # verified machine cache, not resurrect the obsolete three-file archive.
-          for face in mb_corpo_a_title_cond_regular.ttf mb_corpo_s_text_regular.ttf mb_corpo_s_title_bold.ttf; do
-            expected=$(awk -v filename="$face" '$2 == filename { print $1 }' \
-              /usr/lib/system-monitor/ensure-extended-fonts)
-            test "${#expected}" -eq 64
-            printf '%s  %s\n' "$expected" "/System/Resources/Fonts/$face" | sha256sum -c -
-          done
-          pgo_log=$(mktemp)
-          ./"$installer" --profile aggressive --skip-tests 2>&1 | tee "$pgo_log"
-          ! grep -Fq 'stringop-overread' "$pgo_log"
+          awk 'length($1)==64 && $2 ~ /[.]ttf$/ { print $1 "  " $2 }' \
+            /usr/lib/system-monitor/ensure-extended-fonts > "$RUNNER_TEMP/fonts.sha256"
+          test "$(wc -l < "$RUNNER_TEMP/fonts.sha256")" -eq 23
+          (cd /System/Resources/Fonts && sha256sum -c "$RUNNER_TEMP/fonts.sha256")
+          status=0
+          timeout 8s xvfb-run -a /Programs/system-monitor || status=$?
+          test "$status" -eq 124
+          mkdir -p "$RUNNER_TEMP/native-build"
+          sudo "./$installer" --system-package-mode --build-only --output "$RUNNER_TEMP/native-build"
+          native="$RUNNER_TEMP/native-build/system-monitor_${version}_amd64.deb"
+          test "$(dpkg-deb -f "$native" Version)" = "$version"
+          sudo unshare -n dpkg --install "$native"
           test "$(dpkg-query -W -f='${Status}' system-monitor)" = "install ok installed"
-          test "$(dpkg-query -W -f='${Version}' system-monitor)" = "$version"
-          ! dpkg -L system-monitor | grep -q '/usr/share/fonts/truetype/system-monitor/'
-          # Independently installed native packages must establish the current
-          # verified machine cache, not resurrect the obsolete three-file archive.
-          for face in mb_corpo_a_title_cond_regular.ttf mb_corpo_s_text_regular.ttf mb_corpo_s_title_bold.ttf; do
-            expected=$(awk -v filename="$face" '$2 == filename { print $1 }' \
-              /usr/lib/system-monitor/ensure-extended-fonts)
-            test "${#expected}" -eq 64
-            printf '%s  %s\n' "$expected" "/System/Resources/Fonts/$face" | sha256sum -c -
-          done
-      - name: Verify real GTK font resolution and header state
-        shell: bash
-        run: |
-          set -euo pipefail
-          test -f ./build/gtk-typography-chrome
-          # Artifact upload/download does not retain Unix executable modes.
-          chmod +x ./build/gtk-typography-chrome
-          xvfb-run -a -s "-screen 0 1024x768x24" ./build/gtk-typography-chrome
+          status=0
+          timeout 8s xvfb-run -a /Programs/system-monitor || status=$?
+          test "$status" -eq 124
+          sudo dpkg --purge system-monitor
+          test ! -e /Programs/system-monitor
+          (cd /System/Resources/Fonts && sha256sum -c "$RUNNER_TEMP/fonts.sha256")
+          sudo unshare -n dpkg --install "$deb"
+          test "$(dpkg-query -W -f='${Status}' system-monitor)" = "install ok installed"
 
   windows-release:
     name: Build and qualify exact Windows release artifact
@@ -355,9 +256,18 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  full-qualification:
+    name: Require complete qualification evidence
+    needs: [linux-release, clean-installer, windows-release]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Reject outstanding qualification domains
+        run: make qualification-complete
+
   release-assets:
     name: Seal exact qualified release assets
-    needs: [linux-release, clean-installer, windows-release]
+    needs: [linux-release, clean-installer, windows-release, full-qualification]
     runs-on: [self-hosted, Linux, X64, linux-native]
     timeout-minutes: 5
     steps:

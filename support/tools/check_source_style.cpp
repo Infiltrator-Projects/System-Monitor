@@ -626,7 +626,7 @@ static void check_build_and_release_contracts(void)
                  "support/source-groups/windows-product.txt",
                  "support/windows/prepare-typography.ps1",
                  "infiltratr-common-portable",
-                 "support/tools/windows_backend_probe.c",
+                 "support/tests/qualification_windows.c",
                  "system-monitor-$version-windows.exe"})
             require_marker("support/windows/build-release.ps1", windows, marker);
     }

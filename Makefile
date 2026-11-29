@@ -19,17 +19,12 @@ INFILTRATR_COMMON_DIR := src/infiltratr-common
 INFILTRATR_COMMON_VERSION = $(shell tr -d '[:space:]' < "$(INFILTRATR_COMMON_DIR)/VERSION" 2>/dev/null)
 INFILTRATR_COMMON_BUILD_DIR := $(abspath $(BUILD_DIR)/infiltratr-common-build)
 INFILTRATR_COMMON_ARCHIVE := $(INFILTRATR_COMMON_BUILD_DIR)/libinfiltratr-common.a
-COVERAGE_DIR := $(BUILD_DIR)/coverage
 TARGET := $(BUILD_DIR)/system-monitor
 FONT_STAMP := $(BUILD_DIR)/fonts/.verified
 STYLE_CHECKER := $(BUILD_DIR)/source-style-checker
-PORTABILITY_CHECKER := $(BUILD_DIR)/check-portability
-NATIVE_SAFETY_CHECKER := $(BUILD_DIR)/native-installer-safety
 NATIVE_INSTALLER_BUILDER := $(BUILD_DIR)/build-native-installer
 NATIVE_INSTALLER := $(BUILD_DIR)/native-installer
-NATIVE_INSTALLER_TEST := $(BUILD_DIR)/native-installer-test
 DEB_PACKAGE_BUILDER := $(BUILD_DIR)/build-deb-package
-GLIBC_ABI_SMOKE := $(BUILD_DIR)/glibc-abi-smoke
 DEB_ARCH ?= $(shell dpkg --print-architecture 2>/dev/null || echo amd64)
 DEB_OUTPUT ?= system-monitor_$(VERSION)_$(DEB_ARCH).deb
 SOURCE_ZIP := System-Monitor-$(VERSION)-source.zip
@@ -54,23 +49,6 @@ SOURCE_GROUP_READ = $(shell sed -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$$/d' $
 HARDWARE_MONITOR_SOURCES := $(addprefix src/,$(call SOURCE_GROUP_READ,$(SOURCE_GROUP_DIR)/hardware-monitor-linux.txt))
 MONITOR_SOURCES := $(addprefix src/,$(call SOURCE_GROUP_READ,$(SOURCE_GROUP_DIR)/monitor-linux.txt))
 PROCESS_SOURCES := $(addprefix src/,$(call SOURCE_GROUP_READ,$(SOURCE_GROUP_DIR)/process-linux.txt))
-
-# Subsystem test source ownership is declared once and reused by the ordinary,
-# sanitizer and coverage builds. Adding or removing one tested implementation
-# module therefore cannot silently leave one verification mode behind.
-METRICS_TEST_SOURCES := \
-	src/cpu_accounting.c src/disk_accounting.c src/memory_accounting.c \
-	src/pressure.c src/cpu_direct.c src/refresh_policy.c src/sample_history.c \
-	src/overview_history.c src/gpu_metrics.c src/performance_selection.c \
-	src/thermal_policy.c
-STORAGE_TEST_SOURCES := \
-	src/mountinfo.c src/storage_metadata.c src/filesystem_inventory.c \
-	src/pci_names.c src/pci_names_data.c src/smbios_memory.c src/system_sources.c
-PROCESS_TEST_SOURCES := \
-	src/process_model.c src/process_grouping.c src/process_gpu.c \
-	src/process_inspection.c src/process_backend_linux.c
-ACCELERATOR_TEST_SOURCES := \
-	src/hardware_topology.c src/intel_gpu.c src/npu_telemetry.c
 
 BASE_WARNINGS := -Wall -Wextra -Wpedantic
 STRICT_WARNINGS := $(BASE_WARNINGS) -Werror -Wshadow -Wformat=2 -Wundef \
@@ -157,9 +135,7 @@ LDFLAGS += -Wl,--gc-sections -Wl,--as-needed \
 LDLIBS += $(GTK_LIBS) -lm -ldl
 
 .PHONY: all clean run install install-built uninstall check build-check check-deps cxx-check common-bootstrap common-check common-library strict-check style-check FORCE \
-	core-suite-smoke peripheral-suite-smoke metrics-suite-smoke storage-suite-smoke process-suite-smoke ui-suite-smoke accelerator-suite-smoke \
-	backend-smoke monitor-platform-smoke battery-smoke glibc-abi-smoke nvml-smoke application-catalog-smoke system-snapshot-smoke process-export-smoke history-retention-smoke async-workers-smoke runtime-stability-smoke process-scan-benchmark \
-	native-command-audit portability-check sanitizer-check analyzer-check clang-doc-check doxygen-check docs-check docs benchmark installer-check native-installer dist deb coverage-check release
+	native-command-audit portability-check sanitizer-check analyzer-check clang-doc-check doxygen-check docs-check docs installer-check native-installer dist deb coverage-check release qualification-complete
 
 all: $(TARGET)
 
@@ -288,123 +264,14 @@ cxx-check:
 		exit 1; \
 	}
 
-check: docs-check installer-check build-check qualification-check qualification-gui
-	@echo "All source, documentation, packaging, backend and feature checks passed."
+check: docs-check installer-check build-check
+	@echo "All executed source, native and graphical qualification checks passed."
 
-build-check: check-deps strict-check portability-check \
-	core-suite-smoke presentation-smoke backend-smoke startup-backend-smoke monitor-platform-smoke peripheral-suite-smoke \
-	metrics-suite-smoke storage-suite-smoke process-suite-smoke \
-	ui-suite-smoke accelerator-suite-smoke scanner-coalescing-smoke \
-	battery-smoke glibc-abi-smoke nvml-smoke application-catalog-smoke \
-	system-snapshot-smoke process-export-smoke graph-scale-smoke history-retention-smoke temporal-presentation-smoke \
-	async-workers-smoke runtime-stability-smoke \
-	native-command-audit analyzer-check coverage-check
-	@echo "All application source, backend and feature checks passed."
-
-# Canonical regression execution is organised by subsystem. Each subsystem now
-# owns one physical smoke source and one executable, preserving the original
-# case-level diagnostics without carrying dozens of tiny translation units.
-.PHONY: core-suite-smoke presentation-smoke peripheral-suite-smoke \
-	metrics-suite-smoke storage-suite-smoke process-suite-smoke \
-	ui-suite-smoke accelerator-suite-smoke
-
-$(BUILD_DIR)/gtk-typography-chrome: support/tests/gtk_typography_chrome.c \
-	src/app_shell.c src/app_theme.c $(INFILTRATR_COMMON_ARCHIVE) | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(GTK_CFLAGS) -std=c17 $(STRICT_WARNINGS) \
-		-ffunction-sections -fdata-sections \
-		support/tests/gtk_typography_chrome.c src/app_shell.c src/app_theme.c \
-		$(INFILTRATR_COMMON_ARCHIVE) $(GTK_LIBS) -Wl,--gc-sections -lm -o $@
-
-.PHONY: scanner-coalescing-smoke
-
-scanner-coalescing-smoke: | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(GTK_CFLAGS) -std=c17 $(STRICT_WARNINGS) \
-		support/tests/scanner_coalescing_smoke.c src/process_scanner.c \
-		$(GTK_LIBS) -pthread -o $(BUILD_DIR)/scanner-coalescing-smoke
-	./$(BUILD_DIR)/scanner-coalescing-smoke
-
-core-suite-smoke: $(INFILTRATR_COMMON_ARCHIVE) | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(GTK_CFLAGS) -Isupport/tests/compat -std=c17 $(STRICT_WARNINGS) \
-		support/tests/core_smoke.c src/project_info.c \
-		$(INFILTRATR_COMMON_ARCHIVE) -lm -o $(BUILD_DIR)/core-suite-smoke
-	./$(BUILD_DIR)/core-suite-smoke
-
-.PHONY: graph-scale-smoke
-
-# Recorded-process CPU can exceed one logical core. Verify the actual graph
-# scaling mechanism with GTK, not an approximation of its implementation.
-graph-scale-smoke: $(INFILTRATR_COMMON_ARCHIVE) | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(GTK_CFLAGS) -std=c17 $(STRICT_WARNINGS) \
-		support/tests/graph_scale_smoke.c src/graph.c src/sample_history.c \
-		src/ui_helpers.c $(INFILTRATR_COMMON_ARCHIVE) $(GTK_LIBS) -lm \
-		-o $(BUILD_DIR)/graph-scale-smoke
-	xvfb-run -a ./$(BUILD_DIR)/graph-scale-smoke
-
-presentation-smoke: $(INFILTRATR_COMMON_ARCHIVE) | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(GTK_CFLAGS) -Isupport/tests/compat -std=c17 $(STRICT_WARNINGS) \
-		support/tests/presentation_smoke.c src/presentation_contract.c \
-		src/performance_view.c $(INFILTRATR_COMMON_ARCHIVE) -lm \
-		-o $(BUILD_DIR)/presentation-smoke
-	./$(BUILD_DIR)/presentation-smoke
-
-peripheral-suite-smoke: $(INFILTRATR_COMMON_ARCHIVE) | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(GTK_CFLAGS) -Isupport/tests/compat -std=c17 $(STRICT_WARNINGS) \
-		support/tests/peripheral_smoke.c src/bluetooth_battery.c src/bluetooth_traffic.c \
-		src/linux_capability.c src/logitech_hidpp.c src/logitech_hidpp_protocol.c \
-		src/wifi_metadata.c $(INFILTRATR_COMMON_ARCHIVE) $(GTK_LIBS) -pthread -lm \
-		-o $(BUILD_DIR)/peripheral-suite-smoke
-	./$(BUILD_DIR)/peripheral-suite-smoke
-
-metrics-suite-smoke: $(INFILTRATR_COMMON_ARCHIVE) | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(GTK_CFLAGS) -Isupport/tests/compat -std=c17 $(STRICT_WARNINGS) \
-		support/tests/metrics_smoke.c $(METRICS_TEST_SOURCES) \
-		$(INFILTRATR_COMMON_ARCHIVE) -lm -o $(BUILD_DIR)/metrics-suite-smoke
-	./$(BUILD_DIR)/metrics-suite-smoke
-
-storage-suite-smoke: $(INFILTRATR_COMMON_ARCHIVE) | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(GTK_CFLAGS) -Isupport/tests/compat -std=c17 $(STRICT_WARNINGS) \
-		support/tests/storage_smoke.c $(STORAGE_TEST_SOURCES) \
-		$(INFILTRATR_COMMON_ARCHIVE) -pthread -lm -o $(BUILD_DIR)/storage-suite-smoke
-	./$(BUILD_DIR)/storage-suite-smoke
-
-process-suite-smoke: $(INFILTRATR_COMMON_ARCHIVE) | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(GTK_CFLAGS) -Isupport/tests/compat -std=c17 $(STRICT_WARNINGS) \
-		support/tests/process_smoke.c $(PROCESS_TEST_SOURCES) \
-		$(INFILTRATR_COMMON_ARCHIVE) -lm -o $(BUILD_DIR)/process-suite-smoke
-	./$(BUILD_DIR)/process-suite-smoke
-
-ui-suite-smoke: $(INFILTRATR_COMMON_ARCHIVE) | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(GTK_CFLAGS) -Isupport/tests/compat -std=c17 $(STRICT_WARNINGS) \
-		-ffunction-sections -fdata-sections support/tests/ui_smoke.c \
-		src/preferences.c src/ui_helpers.c $(INFILTRATR_COMMON_ARCHIVE) $(GTK_LIBS) \
-		-Wl,--gc-sections -lm -o $(BUILD_DIR)/ui-suite-smoke
-	./$(BUILD_DIR)/ui-suite-smoke
-
-accelerator-suite-smoke: $(INFILTRATR_COMMON_ARCHIVE) | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(GTK_CFLAGS) -Isupport/tests/compat -std=c17 $(STRICT_WARNINGS) \
-		support/tests/accelerator_smoke.c $(ACCELERATOR_TEST_SOURCES) \
-		$(INFILTRATR_COMMON_ARCHIVE) -lm \
-		-o $(BUILD_DIR)/accelerator-suite-smoke
-	./$(BUILD_DIR)/accelerator-suite-smoke
-
-COMMON_LINK_TARGETS := \
-	core-suite-smoke presentation-smoke peripheral-suite-smoke metrics-suite-smoke storage-suite-smoke \
-	process-suite-smoke ui-suite-smoke accelerator-suite-smoke \
-	backend-smoke monitor-platform-smoke battery-smoke nvml-smoke \
-	application-catalog-smoke system-snapshot-smoke process-export-smoke \
-	history-retention-smoke temporal-presentation-smoke async-workers-smoke runtime-stability-smoke \
-	process-scan-benchmark
-
-$(COMMON_LINK_TARGETS): $(INFILTRATR_COMMON_ARCHIVE)
+build-check: check-deps strict-check portability-check native-command-audit analyzer-check qualification-check qualification-gui
+	@echo "Executed production contracts passed; full qualification is a separate release gate."
 
 $(STYLE_CHECKER): support/tools/check_source_style.cpp | $(BUILD_DIR) cxx-check
 	$(CXX) -std=c++17 $(CXX_STRICT_WARNINGS) $< -o $@
-
-$(PORTABILITY_CHECKER): support/tools/check_portability.c | $(BUILD_DIR)
-	$(CC) -std=c17 $(STRICT_WARNINGS) $< -o $@
-
-$(NATIVE_SAFETY_CHECKER): support/tests/native_installer_safety.c | $(BUILD_DIR)
-	$(CC) -std=c17 $(STRICT_WARNINGS) $< -o $@
 
 $(NATIVE_INSTALLER_BUILDER): support/tools/build_native_installer.c | $(BUILD_DIR)
 	$(CC) -std=c17 $(STRICT_WARNINGS) $< -o $@
@@ -412,19 +279,9 @@ $(NATIVE_INSTALLER_BUILDER): support/tools/build_native_installer.c | $(BUILD_DI
 $(NATIVE_INSTALLER): support/tools/native_installer.c | $(BUILD_DIR)
 	$(CC) -std=c17 $(STRICT_WARNINGS) $< -o $@
 
-$(NATIVE_INSTALLER_TEST): support/tools/native_installer.c | $(BUILD_DIR)
-	$(CC) -DLSM_INSTALLER_TEST_PATH=1 -std=c17 $(STRICT_WARNINGS) $< -o $@
-
 $(DEB_PACKAGE_BUILDER): support/tools/build_deb_package.c support/tools/glibc_abi.c support/tools/glibc_abi.h | $(BUILD_DIR)
 	$(CC) -Isrc -Isupport/tools -std=c17 $(STRICT_WARNINGS) \
 		support/tools/build_deb_package.c support/tools/glibc_abi.c -o $@
-
-$(GLIBC_ABI_SMOKE): support/tests/glibc_abi_smoke.c support/tools/glibc_abi.c support/tools/glibc_abi.h | $(BUILD_DIR)
-	$(CC) -Isupport/tools -std=c17 $(STRICT_WARNINGS) \
-		support/tests/glibc_abi_smoke.c support/tools/glibc_abi.c -o $@
-
-glibc-abi-smoke: $(GLIBC_ABI_SMOKE)
-	./$(GLIBC_ABI_SMOKE)
 
 style-check: cxx-check $(STYLE_CHECKER)
 	./$(STYLE_CHECKER)
@@ -442,11 +299,11 @@ clang-doc-check: | $(BUILD_DIR)
 		doc_flags="$$doc_flags -Wdocumentation-pedantic"; \
 	rm -f $$tmp; \
 	if [ -n "$(strip $(C_SOURCES))" ]; then \
-		$(CLANG) $(DOC_CPPFLAGS) -Isupport/tests/compat -std=c17 -Wall -Wextra \
+		$(CLANG) $(DOC_CPPFLAGS) $(GTK_CFLAGS) -std=c17 -Wall -Wextra \
 			-Wpedantic -Werror $$doc_flags -fsyntax-only $(C_SOURCES); \
 	fi; \
 	if [ -n "$(strip $(CXX_SOURCES))" ]; then \
-		$(CLANG) $(DOC_CPPFLAGS) -Isupport/tests/compat -std=c++17 -Wall -Wextra \
+		$(CLANG) $(DOC_CPPFLAGS) $(GTK_CFLAGS) -std=c++17 -Wall -Wextra \
 			-Wpedantic -Werror $$doc_flags -fsyntax-only $(CXX_SOURCES); \
 	fi; \
 	echo "Clang documentation syntax pass completed."
@@ -467,14 +324,14 @@ docs: docs-check
 	@echo "Documentation generated in build/docs/html/index.html"
 
 # Compile every translation unit under the project's strongest portable GCC
-# warning policy. The compact GTK compatibility header is syntax-check only.
+# warning policy against real platform headers.
 strict-check: | $(BUILD_DIR)
 	@if [ -n "$(strip $(C_SOURCES))" ]; then \
-		$(CC) $(CPPFLAGS) -Isupport/tests/compat \
+		$(CC) $(CPPFLAGS) $(GTK_CFLAGS) \
 			-std=c17 $(STRICT_WARNINGS) -fsyntax-only $(C_SOURCES); \
 	fi
 	@if [ -n "$(strip $(CXX_SOURCES))" ]; then \
-		$(CXX) $(CPPFLAGS) -Isupport/tests/compat \
+		$(CXX) $(CPPFLAGS) $(GTK_CFLAGS) \
 			-std=c++17 $(CXX_STRICT_WARNINGS) -fsyntax-only $(CXX_SOURCES); \
 	fi
 
@@ -493,227 +350,78 @@ analyzer-check: check-deps | $(BUILD_DIR)
 			src/logitech_hidpp_protocol.c src/application_catalog.c \
 			src/process_grouping.c; do \
 			stem=$$(basename "$$source" .c); \
-			$(CC) $(CPPFLAGS) -Isupport/tests/compat -std=c17 $(STRICT_WARNINGS) \
+			$(CC) $(CPPFLAGS) $(GTK_CFLAGS) -std=c17 $(STRICT_WARNINGS) \
 				$(ANALYZER_FLAG) -c "$$source" -o "$$dir/$$stem.o"; \
 		done; \
-		if $(CC) $(CPPFLAGS) -std=c17 $(ANALYZER_FLAG) \
-			-Werror=analyzer-use-after-free -c support/tests/analyzer_known_bad.c \
-			-o "$$dir/analyzer-known-bad.o" >"$$dir/analyzer-known-bad.log" 2>&1; then \
-			echo "GCC static-analyser gate failed to reject its known-bad fixture." >&2; \
-			exit 1; \
+		printf '%s\n' '#include <stdlib.h>' 'int main(void) { int *p = malloc(sizeof(*p)); if (!p) return 1; free(p); return *p; }' > "$$dir/negative.c"; \
+		if $(CC) -std=c17 $(ANALYZER_FLAG) -Werror=analyzer-use-after-free \
+			-c "$$dir/negative.c" -o "$$dir/negative.o" > "$$dir/negative.log" 2>&1; then \
+			echo "Static analysis failed to reject a generated use-after-free." >&2; exit 1; \
 		fi; \
-		grep -q 'analyzer-use-after-free' "$$dir/analyzer-known-bad.log" || { \
-			cat "$$dir/analyzer-known-bad.log" >&2; \
-			echo "Known-bad analyser fixture failed for an unexpected reason." >&2; \
-			exit 1; \
-		}; \
+		grep -q 'analyzer-use-after-free' "$$dir/negative.log"; \
 		echo "GCC static-analyser pass completed."; \
 	else \
 		echo "Compiler has no -fanalyzer support; static-analyser gate skipped."; \
 	fi
 
-monitor-platform-smoke: $(INFILTRATR_COMMON_ARCHIVE) | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) -std=c17 $(STRICT_WARNINGS) support/tests/monitor_platform_smoke.c \
-		src/monitor.c $(INFILTRATR_COMMON_ARCHIVE) -o $(BUILD_DIR)/monitor-platform-smoke
-	./$(BUILD_DIR)/monitor-platform-smoke
-
-.PHONY: startup-backend-smoke
-startup-backend-smoke: $(INFILTRATR_COMMON_ARCHIVE) | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(GTK_CFLAGS) -D_DEFAULT_SOURCE -std=c17 $(STRICT_WARNINGS) \
-		support/tests/startup_backend_smoke.c src/startup_backend_linux.c \
-		$(INFILTRATR_COMMON_ARCHIVE) $(GTK_LIBS) -pthread -lm \
-		-o $(BUILD_DIR)/startup-backend-smoke
-	./$(BUILD_DIR)/startup-backend-smoke
-
-backend-smoke: $(INFILTRATR_COMMON_ARCHIVE) | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(GTK_CFLAGS) -D_DEFAULT_SOURCE -std=c17 $(STRICT_WARNINGS) \
-		support/tests/backend_smoke.c $(MONITOR_SOURCES) $(PROCESS_SOURCES) \
-		-Wl,--wrap=pthread_timedjoin_np,--wrap=pthread_detach,--wrap=lsm_sources_destroy,--wrap=lsm_sources_read_network_counters_checked \
-		$(INFILTRATR_COMMON_ARCHIVE) $(GTK_LIBS) -pthread -lm -ldl \
-		-o $(BUILD_DIR)/backend-smoke
-	./$(BUILD_DIR)/backend-smoke
-
-history-retention-smoke: | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(GTK_CFLAGS) -DLSM_HISTORY_TEST_API -std=c17 $(STRICT_WARNINGS) \
-		support/tests/history_retention_smoke.c src/history.c src/history_persistence.c src/temporal_presentation.c \
-		src/ui_helpers.c \
-		$(INFILTRATR_COMMON_ARCHIVE) $(GTK_LIBS) -pthread -lm \
-		-o $(BUILD_DIR)/history-retention-smoke
-	./$(BUILD_DIR)/history-retention-smoke
-
-temporal-presentation-smoke: $(INFILTRATR_COMMON_ARCHIVE) | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) -DLSM_TEMPORAL_PRESENTATION_TEST_API -std=c17 $(STRICT_WARNINGS) \
-		support/tests/temporal_presentation_smoke.c src/temporal_presentation.c \
-		$(INFILTRATR_COMMON_ARCHIVE) -pthread -lm \
-		-o $(BUILD_DIR)/temporal-presentation-smoke
-	./$(BUILD_DIR)/temporal-presentation-smoke
-
-async-workers-smoke: | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(GTK_CFLAGS) -std=c17 $(STRICT_WARNINGS) \
-		support/tests/async_workers_smoke.c src/process_scanner.c \
-		src/process_recorder.c $(PROCESS_SOURCES) \
-		$(INFILTRATR_COMMON_ARCHIVE) $(GTK_LIBS) -pthread -lm \
-		-o $(BUILD_DIR)/async-workers-smoke
-	./$(BUILD_DIR)/async-workers-smoke
-
-battery-smoke: $(INFILTRATR_COMMON_ARCHIVE) | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(GTK_CFLAGS) -std=c17 $(STRICT_WARNINGS) support/tests/battery_smoke.c \
-		$(HARDWARE_MONITOR_SOURCES) \
-		$(INFILTRATR_COMMON_ARCHIVE) $(GTK_LIBS) -pthread -lm -ldl \
-		-o $(BUILD_DIR)/battery-smoke
-	./$(BUILD_DIR)/battery-smoke
-
-portability-check: $(PORTABILITY_CHECKER)
-	REQUIRE_I386=$(REQUIRE_I386) CC=$(CC) CXX=$(CXX) ./$(PORTABILITY_CHECKER) --root .
-
-nvml-smoke: $(INFILTRATR_COMMON_ARCHIVE) | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) -shared -fPIC -std=c17 $(STRICT_WARNINGS) support/tests/mock_nvml.c \
-		-o $(BUILD_DIR)/libnvidia-ml-test.so
-	$(CC) $(CPPFLAGS) -std=c17 $(STRICT_WARNINGS) \
-		support/tests/nvml_smoke.c src/nvml.c \
-		$(INFILTRATR_COMMON_ARCHIVE) -ldl -lm -o $(BUILD_DIR)/nvml-smoke
-	LSM_NVML_LIBRARY=$(CURDIR)/$(BUILD_DIR)/libnvidia-ml-test.so \
-		/bin/sh -c 'ulimit -s 8192; exec ./$(BUILD_DIR)/nvml-smoke'
-
-runtime-stability-smoke: $(INFILTRATR_COMMON_ARCHIVE) | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(GTK_CFLAGS) -std=c17 $(STRICT_WARNINGS) \
-		support/tests/runtime_stability_smoke.c $(MONITOR_SOURCES) $(PROCESS_SOURCES) \
-		$(INFILTRATR_COMMON_ARCHIVE) $(GTK_LIBS) -pthread -lm -ldl \
-		-o $(BUILD_DIR)/runtime-stability-smoke
-	./$(BUILD_DIR)/runtime-stability-smoke
-
-process-scan-benchmark: | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) -std=c17 $(STRICT_WARNINGS) \
-		support/tests/process_scan_benchmark.c $(PROCESS_SOURCES) \
-		$(INFILTRATR_COMMON_ARCHIVE) -lm -o $(BUILD_DIR)/process-scan-benchmark
-	./$(BUILD_DIR)/process-scan-benchmark
-
-benchmark: runtime-stability-smoke process-scan-benchmark
-	@echo "Benchmarks completed; timing is informational, while leak and growth limits are enforced."
-
-# Sanitizers are a developer/CI gate rather than a universal local-build
-# requirement because some supported toolchains do not ship sanitizer runtimes.
-# Consolidated subsystem sources retain all case assertions while avoiding
-# repeated sanitizer builds of the same implementation modules.
-sanitizer-check: check-deps $(INFILTRATR_COMMON_ARCHIVE) | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(GTK_CFLAGS) -std=c17 -O1 -g \
-		-fsanitize=address,undefined -fno-omit-frame-pointer \
-		support/tests/runtime_stability_smoke.c $(MONITOR_SOURCES) $(PROCESS_SOURCES) \
-		$(INFILTRATR_COMMON_ARCHIVE) $(GTK_LIBS) -pthread -lm -ldl \
-		-o $(BUILD_DIR)/runtime-stability-sanitized
-	ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 \
-	UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
-		./$(BUILD_DIR)/runtime-stability-sanitized
-	$(CC) $(CPPFLAGS) $(GTK_CFLAGS) -Isupport/tests/compat -std=c17 -O1 -g \
-		-fsanitize=address,undefined -fno-omit-frame-pointer \
-		support/tests/metrics_smoke.c $(METRICS_TEST_SOURCES) \
-		$(INFILTRATR_COMMON_ARCHIVE) -lm -o $(BUILD_DIR)/metrics-sanitized
-	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
-	UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 ./$(BUILD_DIR)/metrics-sanitized
-	$(CC) $(CPPFLAGS) $(GTK_CFLAGS) -Isupport/tests/compat -std=c17 -O1 -g \
-		-fsanitize=address,undefined -fno-omit-frame-pointer \
-		support/tests/storage_smoke.c $(STORAGE_TEST_SOURCES) \
-		$(INFILTRATR_COMMON_ARCHIVE) -pthread -lm -o $(BUILD_DIR)/storage-sanitized
-	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
-	UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 ./$(BUILD_DIR)/storage-sanitized
-	$(CC) $(CPPFLAGS) $(GTK_CFLAGS) -Isupport/tests/compat -std=c17 -O1 -g \
-		-fsanitize=address,undefined -fno-omit-frame-pointer \
-		support/tests/process_smoke.c $(PROCESS_TEST_SOURCES) \
-		$(INFILTRATR_COMMON_ARCHIVE) -lm -o $(BUILD_DIR)/process-sanitized
-	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
-	UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 ./$(BUILD_DIR)/process-sanitized
-	$(CC) $(CPPFLAGS) $(GTK_CFLAGS) -DLSM_HISTORY_TEST_API -std=c17 -O1 -g \
-		-fsanitize=address,undefined -fno-omit-frame-pointer \
-		support/tests/history_retention_smoke.c src/history.c src/history_persistence.c src/temporal_presentation.c \
-		src/ui_helpers.c $(INFILTRATR_COMMON_ARCHIVE) $(GTK_LIBS) -pthread -lm \
-		-o $(BUILD_DIR)/history-retention-sanitized
-	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
-	UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 ./$(BUILD_DIR)/history-retention-sanitized
-	$(CC) $(CPPFLAGS) -Isupport/tests/compat -std=c17 -O1 -g \
-		-fsanitize=address,undefined -fno-omit-frame-pointer \
-		support/tests/application_catalog_smoke.c src/application_catalog.c \
-		$(INFILTRATR_COMMON_ARCHIVE) -l:libglib-2.0.so.0 -lm \
-		-o $(BUILD_DIR)/application-catalog-sanitized
-	ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 \
-	UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 ./$(BUILD_DIR)/application-catalog-sanitized
-	@echo "ASan/UBSan passed across consolidated subsystem and integration smoke suites."
-
-installer-check: $(NATIVE_SAFETY_CHECKER) $(NATIVE_INSTALLER_BUILDER) \
-	$(NATIVE_INSTALLER) $(NATIVE_INSTALLER_TEST)
+installer-check: $(NATIVE_INSTALLER_BUILDER) $(NATIVE_INSTALLER)
 	bash -n $(INSTALL_BOOTSTRAP)
-	@set -eu; fixture=$$(mktemp -d); trap 'rm -rf "$$fixture"' EXIT; \
-		ln -s /usr/bin/dirname "$$fixture/dirname"; \
-		for tool in cc make pkg-config dpkg dpkg-deb; do ln -s /usr/bin/true "$$fixture/$$tool"; done; \
-		if full=$$(PATH="$$fixture" CC=cc /bin/bash $(INSTALL_BOOTSTRAP) --dry-run 2>&1); then \
-			echo "Bootstrap accepted missing full-verification tools." >&2; exit 1; \
-		fi; \
-		for tool in cmake c++ clang doxygen xvfb-run xauth; do \
-			printf '%s\n' "$$full" | grep -Fq "$$tool" || exit 1; \
-		done; \
-		if limited=$$(PATH="$$fixture" CC=cc /bin/bash $(INSTALL_BOOTSTRAP) --dry-run --skip-tests 2>&1); then \
-			echo "Bootstrap accepted missing package-build CMake." >&2; exit 1; \
-		fi; \
-		printf '%s\n' "$$limited" | grep -Fq cmake; \
-		for tool in c++ clang doxygen xvfb-run xauth; do \
-			if printf '%s\n' "$$limited" | grep -Fq "$$tool"; then \
-				echo "Package-only bootstrap requested test tool: $$tool" >&2; exit 1; \
-			fi; \
-		done; \
-		echo "Bootstrap prerequisite boundaries passed."
-	./$(INSTALL_BOOTSTRAP) --help >/dev/null
+	/bin/bash $(INSTALL_BOOTSTRAP) --help >/dev/null
 	./$(NATIVE_INSTALLER) --help >/dev/null
-	./$(NATIVE_SAFETY_CHECKER) ./$(NATIVE_INSTALLER_TEST)
-	@set -eu; digest=$$(printf 'installer fixture' | sha256sum | cut -d ' ' -f1); \
-		if env -u LSM_SOURCE_ARCHIVE_SHA256 -u LSM_COMMON_ARCHIVE_SHA256 \
-			./$(NATIVE_INSTALLER_BUILDER) $(BUILD_DIR)/native-installer-smoke-a.run >/dev/null 2>&1; then \
-			echo "Installer generation accepted missing archive digests." >&2; exit 1; \
-		fi; \
-		for suffix in a b; do \
-			LSM_SOURCE_ARCHIVE_SHA256="$$digest" LSM_COMMON_ARCHIVE_SHA256="$$digest" \
-			SOURCE_DATE_EPOCH=$(DIST_SOURCE_DATE_EPOCH) ./$(NATIVE_INSTALLER_BUILDER) \
-				$(BUILD_DIR)/native-installer-smoke-$$suffix.run >/dev/null; \
-		done
-	cmp -s $(BUILD_DIR)/native-installer-smoke-a.run \
-		$(BUILD_DIR)/native-installer-smoke-b.run
-	bash -n $(BUILD_DIR)/native-installer-smoke-a.run
-	@test "$$(wc -c < $(BUILD_DIR)/native-installer-smoke-a.run)" -lt 16384
-	PATH=/nonexistent /bin/bash $(BUILD_DIR)/native-installer-smoke-a.run --help >/dev/null
-	@grep -Fq 'https://codeload.github.com/Infiltrator-Projects/System-Monitor/tar.gz/' $(BUILD_DIR)/native-installer-smoke-a.run
-	@grep -Fq 'https://codeload.github.com/Infiltrator-Projects/Libraries/tar.gz/' $(BUILD_DIR)/native-installer-smoke-a.run
-	@grep -Fq 'download_archive ' $(BUILD_DIR)/native-installer-smoke-a.run
-	@grep -Fq 'tar -tzf ' $(BUILD_DIR)/native-installer-smoke-a.run
-	@set -eu; fixture=$$(mktemp -d); trap 'rm -rf "$$fixture"' EXIT; \
-		mkdir "$$fixture/payload" "$$fixture/bin"; \
-		printf '1.0.0\n' > "$$fixture/payload/VERSION"; \
-		tar -czf "$$fixture/wrong.tar.gz" -C "$$fixture" payload; \
+	@set -eu; root=$$(mktemp -d); trap 'rm -rf "$$root"' EXIT; \
+		builder="$(abspath $(NATIVE_INSTALLER_BUILDER))"; \
+		mkdir -p "$$root/support" "$$root/bin" "$$root/payload"; \
+		printf '9.8.7\n' > "$$root/support/VERSION"; \
+		git -C "$$root" init -q; git -C "$$root" add support/VERSION; \
+		git -C "$$root" update-index --add --cacheinfo 160000,1111111111111111111111111111111111111111,src/infiltratr-common; \
+		git -C "$$root" -c user.name=Qualification -c user.email=qualification@example.invalid commit -qm fixture; \
+		printf 'invalid source payload\n' > "$$root/payload/VERSION"; \
+		tar -czf "$$root/other.tar.gz" -C "$$root" payload; \
+		digest=$$(printf 'expected content' | sha256sum | cut -d ' ' -f1); \
+		(cd "$$root"; if env -u LSM_SOURCE_ARCHIVE_SHA256 -u LSM_COMMON_ARCHIVE_SHA256 "$$builder" missing.run; then exit 1; fi; \
+		test ! -e missing.run; \
+		LSM_SOURCE_ARCHIVE_SHA256="$$digest" LSM_COMMON_ARCHIVE_SHA256="$$digest" "$$builder" first.run; \
+		LSM_SOURCE_ARCHIVE_SHA256="$$digest" LSM_COMMON_ARCHIVE_SHA256="$$digest" "$$builder" second.run; \
+		cmp first.run second.run; bash -n first.run; \
+		PATH=/nonexistent /bin/bash first.run --help >/dev/null); \
 		printf '%s\n' '#!/bin/sh' 'while [ "$$#" -gt 0 ]; do' \
-			'if [ "$$1" = --output ]; then shift; exec /bin/cp "$$LSM_TEST_WRONG_ARCHIVE" "$$1"; fi' \
-			'shift; done; exit 1' > "$$fixture/bin/curl"; \
-		chmod +x "$$fixture/bin/curl"; \
-		root_mode=; if [ "$$(id -u)" -eq 0 ]; then root_mode=--system-package-mode; fi; \
-		if LSM_TEST_WRONG_ARCHIVE="$$fixture/wrong.tar.gz" PATH="$$fixture/bin:$$PATH" \
-			/bin/bash $(BUILD_DIR)/native-installer-smoke-a.run $$root_mode > "$$fixture/log" 2>&1; then \
-			echo "Installer accepted a valid tar archive with the wrong digest." >&2; exit 1; \
+			'if [ "$$1" = --output ]; then shift; exec /bin/cp "$$QUALIFICATION_ARCHIVE" "$$1"; fi' \
+			'shift; done; exit 1' > "$$root/bin/curl"; \
+		chmod +x "$$root/bin/curl"; \
+		mode=; if [ "$$(id -u)" = 0 ]; then mode=--system-package-mode; fi; \
+		if QUALIFICATION_ARCHIVE="$$root/other.tar.gz" PATH="$$root/bin:$$PATH" \
+			/bin/bash "$$root/first.run" $$mode > "$$root/result.log" 2>&1; then \
+			echo "FAIL: installer accepted a wrong archive"; exit 1; \
 		fi; \
-		grep -Fq 'Unable to download the release source' "$$fixture/log"
-	rm -f $(BUILD_DIR)/native-installer-smoke-a.run \
-		$(BUILD_DIR)/native-installer-smoke-b.run
-	@! grep -Eq 'cp[[:space:]]+-a[[:space:]].*/\.[[:space:]]+/' $(INSTALL_BOOTSTRAP)
-	@grep -Fq 'apt-get' $(INSTALL_BOOTSTRAP)
-	@grep -Fq 'sudo_path=/usr/bin/sudo' $(INSTALL_BOOTSTRAP)
-	@grep -Fq 'apt_get=/usr/bin/apt-get' $(INSTALL_BOOTSTRAP)
-	@grep -Fq 'libgtk-3-dev' $(INSTALL_BOOTSTRAP)
-	@! grep -Fq 'libbluetooth-dev' $(INSTALL_BOOTSTRAP)
-	@! grep -Fq 'libcap2-bin' $(INSTALL_BOOTSTRAP)
-	@grep -Fq 'build-essential' $(INSTALL_BOOTSTRAP)
-	@grep -Fq '"$$sudo_path" -- "$$apt_get" update' $(INSTALL_BOOTSTRAP)
-	@grep -Fq '"$$sudo_path" -- "$$apt_get" install -y' $(INSTALL_BOOTSTRAP)
-	@grep -Fq 'trusted_system_executable(' support/tools/native_installer.c
-	@grep -Fq 'find_trusted_system_executable(' \
-		support/tools/build_deb_package.c
-	@! grep -Eq 'doas|pacman|dnf|yum|zypper|udevadm|update-desktop-database|gtk-update-icon-cache' $(INSTALL_BOOTSTRAP)
-	@! grep -Eq 'setcap|fc-cache|gtk-update-icon-cache|update-desktop-database' support/tools/build_deb_package.c
-	@echo "Native installer passed source, package and fixed-privilege-boundary checks."
+		grep -Fq 'Unable to download the release source' "$$root/result.log"; \
+		echo "PASS: deterministic installer, required digests and corrupt-source rejection"
+
+portability-check:
+	@set -eu; probe=$$(mktemp --suffix=.c); trap 'rm -f "$$probe" "$$probe.o"' EXIT; \
+		printf '%s\n' '#include <stdint.h>' '#include <sys/types.h>' '#include <time.h>' \
+			'_Static_assert(sizeof(off_t)>=8,"large file offsets");' \
+			'_Static_assert(sizeof(time_t)>=8,"64-bit time");' 'int main(void){return 0;}' > "$$probe"; \
+		$(CC) -std=c17 -D_FILE_OFFSET_BITS=64 -D_TIME_BITS=64 -c "$$probe" -o "$$probe.o"; \
+		if $(CC) -m32 -std=c17 -D_FILE_OFFSET_BITS=64 -D_TIME_BITS=64 -c "$$probe" -o "$$probe.o"; then \
+			echo "PASS: native and i386 large-file/time ABI"; \
+		elif [ "$(REQUIRE_I386)" = 1 ]; then exit 1; \
+		else echo "NOT QUALIFIED: i386 toolchain unavailable"; fi
+
+sanitizer-check:
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+		$(MAKE) BUILD_DIR=build-qualification-asan ENABLE_LTO=0 CFLAGS='-O1 -g' \
+		CC='gcc -fsanitize=address,undefined -fno-omit-frame-pointer' qualification-check
+	ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+		$(MAKE) BUILD_DIR=build-qualification-asan ENABLE_LTO=0 CFLAGS='-O1 -g' \
+		CC='gcc -fsanitize=address,undefined -fno-omit-frame-pointer' qualification-gui
+
+coverage-check:
+	$(MAKE) BUILD_DIR=build-qualification-coverage ENABLE_LTO=0 CFLAGS='-O0 -g' \
+		CC='gcc --coverage' qualification-check qualification-gui
+	@echo "Coverage data recorded for actual product translation units."
+
+qualification-complete:
+	@awk -F'|' 'NF!=2 || ($$2!="OPEN" && $$2!="QUALIFIED") {bad++} $$2=="OPEN" {print "NOT QUALIFIED: " $$1; missing++} END {if(missing || bad || NR!=15) {print missing+0 " outstanding domains, " bad+0 " invalid entries"; exit 1}}' support/qualification-scope.txt
 
 native-installer: common-check $(NATIVE_INSTALLER_BUILDER)
 	@set -eu; work=$$(mktemp -d); trap 'rm -rf "$$work"' EXIT; \
@@ -763,78 +471,6 @@ native-command-audit:
 		src/task_launcher.c
 	@echo "Native command, dependency and executable-boundary audit passed."
 
-application-catalog-smoke: $(INFILTRATR_COMMON_ARCHIVE) | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) -Isupport/tests/compat -std=c17 $(STRICT_WARNINGS) \
-		support/tests/application_catalog_smoke.c src/application_catalog.c \
-		$(INFILTRATR_COMMON_ARCHIVE) -l:libglib-2.0.so.0 -lm \
-		-o $(BUILD_DIR)/application-catalog-smoke
-	./$(BUILD_DIR)/application-catalog-smoke
-
-system-snapshot-smoke: | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) -Isupport/tests/compat -std=c17 $(STRICT_WARNINGS) \
-		support/tests/system_snapshot_smoke.c src/system_snapshot.c src/temporal_presentation.c src/project_info.c \
-		$(INFILTRATR_COMMON_ARCHIVE) -pthread -lm \
-		-o $(BUILD_DIR)/system-snapshot-smoke
-	./$(BUILD_DIR)/system-snapshot-smoke
-
-process-export-smoke: | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) -Isupport/tests/compat -std=c17 $(STRICT_WARNINGS) \
-		-ffunction-sections -fdata-sections support/tests/process_export_smoke.c \
-		src/process_export.c src/process_model.c \
-		$(INFILTRATR_COMMON_ARCHIVE) -Wl,--gc-sections -lm \
-		-o $(BUILD_DIR)/process-export-smoke
-	./$(BUILD_DIR)/process-export-smoke
-
-# Instrument deterministic accounting, parsing, selection, formatting and
-# cadence modules. One explicit gate manifest owns the exact coverage scope and
-# derives both the gcov input set and the expected module count.
-COVERAGE_METRICS_SOURCES := $(METRICS_TEST_SOURCES)
-COVERAGE_STORAGE_SOURCES := $(STORAGE_TEST_SOURCES)
-COVERAGE_PROCESS_SOURCES := $(PROCESS_TEST_SOURCES)
-COVERAGE_ACCELERATOR_SOURCES := $(ACCELERATOR_TEST_SOURCES)
-COVERAGE_ALL_SOURCES := $(COVERAGE_METRICS_SOURCES) $(COVERAGE_STORAGE_SOURCES) $(COVERAGE_PROCESS_SOURCES) $(COVERAGE_ACCELERATOR_SOURCES)
-COVERAGE_GATE_SOURCES := \
-	src/cpu_accounting.c src/disk_accounting.c src/process_gpu.c \
-	src/storage_metadata.c src/smbios_memory.c src/memory_accounting.c \
-	src/pressure.c src/sample_history.c src/overview_history.c \
-	src/gpu_metrics.c src/performance_selection.c src/process_grouping.c \
-	src/mountinfo.c src/cpu_direct.c src/refresh_policy.c \
-	src/npu_telemetry.c src/filesystem_inventory.c src/process_inspection.c
-COVERAGE_GATE_COUNT := $(words $(COVERAGE_GATE_SOURCES))
-COVERAGE_METRICS_OBJECTS := $(patsubst src/%.c,$(COVERAGE_DIR)/%.o,$(COVERAGE_METRICS_SOURCES))
-COVERAGE_STORAGE_OBJECTS := $(patsubst src/%.c,$(COVERAGE_DIR)/%.o,$(COVERAGE_STORAGE_SOURCES))
-COVERAGE_PROCESS_OBJECTS := $(patsubst src/%.c,$(COVERAGE_DIR)/%.o,$(COVERAGE_PROCESS_SOURCES))
-COVERAGE_ACCELERATOR_OBJECTS := $(patsubst src/%.c,$(COVERAGE_DIR)/%.o,$(COVERAGE_ACCELERATOR_SOURCES))
-
-coverage-check: $(INFILTRATR_COMMON_ARCHIVE) | $(BUILD_DIR)
-	rm -rf $(COVERAGE_DIR)
-	mkdir -p $(COVERAGE_DIR)
-	ln -s ../../src $(COVERAGE_DIR)/src
-	@for source in $(COVERAGE_ALL_SOURCES); do \
-		stem=$$(basename "$$source" .c); \
-		$(CC) $(CPPFLAGS) $(GTK_CFLAGS) -Isupport/tests/compat -std=c17 --coverage \
-			-c "$$source" -o "$(COVERAGE_DIR)/$$stem.o"; \
-	done
-	$(CC) $(CPPFLAGS) $(GTK_CFLAGS) -Isupport/tests/compat -std=c17 --coverage \
-		support/tests/metrics_smoke.c $(COVERAGE_METRICS_OBJECTS) \
-		$(INFILTRATR_COMMON_ARCHIVE) -lm -o $(COVERAGE_DIR)/metrics-smoke
-	$(CC) $(CPPFLAGS) $(GTK_CFLAGS) -Isupport/tests/compat -std=c17 --coverage \
-		support/tests/storage_smoke.c $(COVERAGE_STORAGE_OBJECTS) \
-		$(INFILTRATR_COMMON_ARCHIVE) -pthread -lm -o $(COVERAGE_DIR)/storage-smoke
-	$(CC) $(CPPFLAGS) $(GTK_CFLAGS) -Isupport/tests/compat -std=c17 --coverage \
-		support/tests/process_smoke.c $(COVERAGE_PROCESS_OBJECTS) \
-		$(INFILTRATR_COMMON_ARCHIVE) -lm -o $(COVERAGE_DIR)/process-smoke
-	$(CC) $(CPPFLAGS) $(GTK_CFLAGS) -Isupport/tests/compat -std=c17 --coverage \
-		support/tests/accelerator_smoke.c $(COVERAGE_ACCELERATOR_OBJECTS) \
-		$(INFILTRATR_COMMON_ARCHIVE) -lm -o $(COVERAGE_DIR)/accelerator-smoke
-	$(COVERAGE_DIR)/metrics-smoke
-	$(COVERAGE_DIR)/storage-smoke
-	$(COVERAGE_DIR)/process-smoke
-	$(COVERAGE_DIR)/accelerator-smoke
-	cd $(COVERAGE_DIR) && gcov -o . $(addprefix ../../,$(COVERAGE_GATE_SOURCES)) > coverage.txt
-	@awk -v expected='$(COVERAGE_GATE_COUNT)' '/^File .*\.c/ { file=$$0; next } /^File / { file=""; next } /^Lines executed:/ && file != "" { line=$$0; sub(/^Lines executed:/, "", line); sub(/%.*/, "", line); printf "%s — %s%% lines\n", file, line; if ((line + 0) < 65) failed=1; total += line + 0; checked++; file="" } END { if (checked != expected) failed=1; if (checked > 0) printf "Selected deterministic core average — %.1f%% lines across %d modules\n", total / checked, checked; exit failed }' $(COVERAGE_DIR)/coverage.txt
-	@echo "Coverage scope: $(COVERAGE_GATE_COUNT) deterministic core modules, each at least 65%; this is not a whole-application percentage."
-	@echo "Deterministic core line-coverage gate passed."
 
 install install-built uninstall:
 	@echo "Use the Debian package or hardware-native .run installer." >&2

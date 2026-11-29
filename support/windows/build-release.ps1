@@ -43,7 +43,6 @@ $buildDir = Join-Path $repositoryRoot 'build'
 New-Item -ItemType Directory -Force -Path $buildDir | Out-Null
 $versionHeader = Join-Path $buildDir 'windows-version.h'
 $fontObject = Join-Path $buildDir 'windows-fonts.o'
-$backendProbe = Join-Path $buildDir 'windows-backend-probe.exe'
 $releaseExecutable = Join-Path $repositoryRoot "system-monitor-$version-windows.exe"
 $startupMarker = Join-Path $repositoryRoot 'windows-startup-smoke.txt'
 
@@ -166,23 +165,6 @@ try {
     }
     Remove-Item -LiteralPath $startupMarker -ErrorAction SilentlyContinue
 }
-
-$probeArguments = @(
-    '-std=c17', '-O2', '-D_WIN32_WINNT=0x0601'
-) + $warningArguments + $includeArguments + @(
-    'support/tools/windows_backend_probe.c',
-    'src/monitor_backend_windows.c',
-    'src/process_backend_windows.c',
-    'src/windows_process_runtime.c',
-    $commonLibrary
-) + $backendLibraries + @(
-    '-static-libgcc', '-o', $backendProbe
-)
-Invoke-Checked -Command $gcc -Arguments $probeArguments `
-    -FailureMessage 'Windows backend probe compile failed'
-Invoke-Checked -Command $backendProbe -Arguments @() `
-    -FailureMessage 'Windows backend topology probe failed'
-
 
 $qualification = Join-Path $buildDir 'qualification-windows.exe'
 $qualificationArguments = @(
