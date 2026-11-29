@@ -211,3 +211,7 @@ of failed Debian maintainer scripts: their recovery remains dpkg-owned.
 ## Linux efficiency-mode restoration
 
 The process smoke test requires exact CPU-priority restoration after successful activation, rejects disable without a captured process instance, and verifies that activation never raises an already lower-priority process. When the kernel will not permit restoring the prior nice value, activation must fail before modifying scheduling state. The regression exercises both the permission-dependent path and a child already at low priority; an accepted activation may no longer pass with a failed restore.
+
+## Windows handle-bound process operations
+
+The native backend probe creates a disposable child process, verifies that a stale creation-time identity cannot change its priority or terminate it, applies a native priority class, round-trips its affinity on single-group hosts, and verifies forced termination. The portable affinity mask cannot describe multiple processor groups, so that boundary rejects the operation. The Windows Processes list exposes priority and explicit forced termination through a context menu; it captures the instance token before any nested menu or confirmation loop. Unix nice values, graceful termination, suspension, tree operations and efficiency policy remain separate unsupported contracts in this revision.

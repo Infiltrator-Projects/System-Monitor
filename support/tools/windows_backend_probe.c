@@ -25,6 +25,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static double bytes_to_gb(uint64_t bytes)
 {
@@ -194,8 +195,66 @@ static bool verify_registry_string_boundary(void)
     return passed;
 }
 
-int main(void)
+static bool verify_native_process_control(void)
 {
+    char executable[MAX_PATH];
+    const DWORD length = GetModuleFileNameA(NULL, executable, MAX_PATH);
+    if (length == 0U || length >= MAX_PATH) return false;
+    char command[MAX_PATH + 40];
+    const int written = snprintf(command, sizeof(command),
+        "\"%s\" --control-child", executable);
+    if (written < 0 || (size_t)written >= sizeof(command)) return false;
+    STARTUPINFOA startup = {0};
+    PROCESS_INFORMATION child = {0};
+    startup.cb = sizeof(startup);
+    if (!CreateProcessA(executable, command, NULL, NULL, FALSE,
+                        CREATE_NO_WINDOW, NULL, NULL, &startup, &child))
+        return false;
+    FILETIME creation, exit_time, kernel, user;
+    bool okay = GetProcessTimes(child.hProcess, &creation, &exit_time,
+                                &kernel, &user) != FALSE;
+    const LsmProcessInstanceId instance_id = okay ?
+        ((uint64_t)creation.dwHighDateTime << 32U) | creation.dwLowDateTime : 0U;
+    const LsmProcessId pid = child.dwProcessId;
+    const DWORD original = GetPriorityClass(child.hProcess);
+    okay = okay && original != 0U &&
+        !lsm_process_set_priority(pid, instance_id + 1U, LSM_PROCESS_PRIORITY_LOW) &&
+        GetPriorityClass(child.hProcess) == original &&
+        lsm_process_set_priority(pid, instance_id, LSM_PROCESS_PRIORITY_LOW) &&
+        GetPriorityClass(child.hProcess) == IDLE_PRIORITY_CLASS;
+    if (okay && GetActiveProcessorGroupCount() == 1U) {
+        bool enabled[LSM_PROCESS_MAX_CPUS] = {0};
+        const size_t count = lsm_process_affinity_get(
+            pid, instance_id, enabled, LSM_PROCESS_MAX_CPUS);
+        okay = count > 0U &&
+            lsm_process_affinity_set(pid, instance_id, enabled, count);
+    }
+    if (okay)
+        okay = !lsm_process_control(pid, instance_id + 1U,
+                                    LSM_PROCESS_CONTROL_FORCE_TERMINATE) &&
+            WaitForSingleObject(child.hProcess, 0U) == WAIT_TIMEOUT &&
+            lsm_process_control(pid, instance_id,
+                                 LSM_PROCESS_CONTROL_FORCE_TERMINATE) &&
+            WaitForSingleObject(child.hProcess, 5000U) == WAIT_OBJECT_0;
+    if (WaitForSingleObject(child.hProcess, 0U) == WAIT_TIMEOUT) {
+        (void)TerminateProcess(child.hProcess, 1U);
+        (void)WaitForSingleObject(child.hProcess, 5000U);
+    }
+    CloseHandle(child.hThread);
+    CloseHandle(child.hProcess);
+    return okay;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2 && strcmp(argv[1], "--control-child") == 0) {
+        Sleep(30000U);
+        return EXIT_SUCCESS;
+    }
+    if (!verify_native_process_control()) {
+        fputs("Native process-control contract failed.\n", stderr);
+        return EXIT_FAILURE;
+    }
     printf("System Monitor experimental Windows backend probe\n\n");
 
     if (!verify_registry_string_boundary()) {
@@ -331,9 +390,7 @@ int main(void)
             printf("        exe: %s\n", process->executable);
     }
 
-    printf("\nRead-only backend probe completed successfully.\n");
-    printf("Process control, services, users, startup apps and device backends ");
-    printf("are intentionally not implemented in this release.\n");
+    printf("\nNative backend and process-control probes completed successfully.\n");
 
     lsm_process_list_free(processes);
     lsm_process_backend_destroy(process_backend);

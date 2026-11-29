@@ -10,9 +10,9 @@
  * samples calculate CPU and I/O rates without confusing PID reuse.
  *
  * Process ownership and account identity come from native access-token SIDs.
- * Command-line recovery, GPU/cgroup enrichment and all process-control
- * operations are intentionally unsupported in this first backend. Callers
- * receive partial rows rather than guessed values.
+ * Native handle-based priority, single-group affinity and termination
+ * operations validate process creation time on the same handle used to act.
+ * Unsupported platform-specific operations return explicit native errors.
  *
  * @author Shannon Smith
  * @copyright Copyright (c) 2000-2026 Shannon Smith
@@ -729,14 +729,56 @@ static bool unsupported_process_operation(void)
     return false;
 }
 
+/* Acquire the actual process object, not just a checked numeric PID. */
+static HANDLE open_control_process(LsmProcessId pid,
+                                   LsmProcessInstanceId instance_id,
+                                   DWORD access)
+{
+    DWORD native = 0U;
+    if (!native_pid(pid, &native) || instance_id == 0U) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
+    HANDLE process = OpenProcess(
+        access | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, native);
+    if (!process) return NULL;
+    LsmProcessInstanceId observed = 0U;
+    (void)process_cpu_time_100ns(process, &observed, NULL);
+    if (observed != instance_id ||
+        WaitForSingleObject(process, 0U) != WAIT_TIMEOUT) {
+        CloseHandle(process);
+        SetLastError(ERROR_NOT_FOUND);
+        return NULL;
+    }
+    return process;
+}
+
+static bool finish_control(HANDLE process, bool success)
+{
+    const DWORD error = success ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(process);
+    SetLastError(error);
+    return success;
+}
+
 bool lsm_process_set_priority(LsmProcessId pid,
                               LsmProcessInstanceId instance_id,
                               LsmProcessPriority priority)
 {
-    (void)pid;
-    (void)instance_id;
-    (void)priority;
-    return unsupported_process_operation();
+    DWORD native = 0U;
+    switch (priority) {
+        case LSM_PROCESS_PRIORITY_HIGH: native = HIGH_PRIORITY_CLASS; break;
+        case LSM_PROCESS_PRIORITY_ABOVE_NORMAL: native = ABOVE_NORMAL_PRIORITY_CLASS; break;
+        case LSM_PROCESS_PRIORITY_NORMAL: native = NORMAL_PRIORITY_CLASS; break;
+        case LSM_PROCESS_PRIORITY_BELOW_NORMAL: native = BELOW_NORMAL_PRIORITY_CLASS; break;
+        case LSM_PROCESS_PRIORITY_LOW: native = IDLE_PRIORITY_CLASS; break;
+        default:
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return false;
+    }
+    HANDLE process = open_control_process(pid, instance_id, PROCESS_SET_INFORMATION);
+    if (!process) return false;
+    return finish_control(process, SetPriorityClass(process, native) != FALSE);
 }
 
 bool lsm_process_set_nice(LsmProcessId pid,
@@ -759,27 +801,67 @@ bool lsm_process_set_efficiency(LsmProcessId pid,
     return unsupported_process_operation();
 }
 
+/* The portable bool array has no processor-group coordinate. Fail closed
+ * rather than interpreting a group-relative bit as a global CPU number. */
+static bool single_group_affinity(HANDLE process, DWORD_PTR *mask,
+                                  DWORD_PTR *system_mask)
+{
+    if (GetActiveProcessorGroupCount() != 1U)
+        return unsupported_process_operation();
+    return GetProcessAffinityMask(process, mask, system_mask) != FALSE;
+}
+
 size_t lsm_process_affinity_get(LsmProcessId pid,
                                 LsmProcessInstanceId instance_id,
                                 bool *enabled, size_t capacity)
 {
-    (void)pid;
-    (void)instance_id;
-    (void)enabled;
-    (void)capacity;
-    SetLastError(ERROR_NOT_SUPPORTED);
-    return 0U;
+    if (!enabled || capacity == 0U) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return 0U;
+    }
+    HANDLE process = open_control_process(pid, instance_id, PROCESS_QUERY_INFORMATION);
+    if (!process) return 0U;
+    DWORD_PTR mask = 0U, system_mask = 0U;
+    if (!single_group_affinity(process, &mask, &system_mask)) {
+        (void)finish_control(process, false);
+        return 0U;
+    }
+    size_t count = 0U;
+    for (size_t i = 0U; i < sizeof(system_mask) * CHAR_BIT; i++)
+        if ((system_mask & ((DWORD_PTR)1U << i)) != 0U) count = i + 1U;
+    if (count == 0U || count > capacity) {
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        (void)finish_control(process, false);
+        return 0U;
+    }
+    for (size_t i = 0U; i < count; i++)
+        enabled[i] = (mask & ((DWORD_PTR)1U << i)) != 0U;
+    (void)finish_control(process, true);
+    return count;
 }
 
 bool lsm_process_affinity_set(LsmProcessId pid,
                               LsmProcessInstanceId instance_id,
                               const bool *enabled, size_t count)
 {
-    (void)pid;
-    (void)instance_id;
-    (void)enabled;
-    (void)count;
-    return unsupported_process_operation();
+    if (!enabled || count == 0U || count > sizeof(DWORD_PTR) * CHAR_BIT) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    HANDLE process = open_control_process(pid, instance_id,
+        PROCESS_QUERY_INFORMATION | PROCESS_SET_INFORMATION);
+    if (!process) return false;
+    DWORD_PTR current = 0U, system_mask = 0U, requested = 0U;
+    if (!single_group_affinity(process, &current, &system_mask))
+        return finish_control(process, false);
+    for (size_t i = 0U; i < count; i++)
+        if (enabled[i]) requested |= (DWORD_PTR)1U << i;
+    if (requested == 0U || (requested & ~system_mask) != 0U) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return finish_control(process, false);
+    }
+    return finish_control(process,
+        SetProcessAffinityMask(process, requested) != FALSE);
 }
 
 bool lsm_process_control_tree(LsmProcessId root_pid,
@@ -796,10 +878,28 @@ bool lsm_process_control(LsmProcessId pid,
                          LsmProcessInstanceId instance_id,
                          LsmProcessControl action)
 {
-    (void)pid;
-    (void)instance_id;
-    (void)action;
-    return unsupported_process_operation();
+    switch (action) {
+        case LSM_PROCESS_CONTROL_TERMINATE:
+        case LSM_PROCESS_CONTROL_FORCE_TERMINATE:
+            break;
+        case LSM_PROCESS_CONTROL_SUSPEND:
+        case LSM_PROCESS_CONTROL_RESUME:
+            return unsupported_process_operation();
+        default:
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return false;
+    }
+    /* Win32 has no general SIGTERM equivalent. Only the explicitly forced
+     * operation uses TerminateProcess; never silently force a graceful one. */
+    if (action != LSM_PROCESS_CONTROL_FORCE_TERMINATE)
+        return unsupported_process_operation();
+    if (pid == (LsmProcessId)GetCurrentProcessId()) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    HANDLE process = open_control_process(pid, instance_id, PROCESS_TERMINATE);
+    if (!process) return false;
+    return finish_control(process, TerminateProcess(process, 1U) != FALSE);
 }
 
 void lsm_process_error_message(char *buffer, size_t size)

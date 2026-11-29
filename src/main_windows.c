@@ -2371,7 +2371,8 @@ static void refresh_processes(LsmWindowsUiState *state)
 
             LVITEMW item;
             ZeroMemory(&item, sizeof(item));
-            item.mask = LVIF_TEXT;
+            item.mask = LVIF_TEXT | LVIF_PARAM;
+            item.lParam = (LPARAM)index;
             item.iItem = (int)index;
             item.iSubItem = 0;
             item.pszText = text;
@@ -2466,7 +2467,7 @@ static void refresh_processes(LsmWindowsUiState *state)
     wchar_t status[160];
     (void)swprintf(
         status, sizeof(status) / sizeof(status[0]),
-        L"%zu Windows processes - read-only", count);
+        L"%zu Windows processes", count);
     set_status(state, status);
 }
 
@@ -2849,6 +2850,73 @@ static void apply_titlebar_theme(LsmWindowsUiState *state)
         &enabled, sizeof(enabled));
 }
 
+/* Capture the selected instance before entering the nested menu/confirmation
+ * message loop, which may deliver another asynchronous refresh. */
+static void windows_process_menu(LsmWindowsUiState *state, int row, POINT point)
+{
+    if (!state || row < 0 || !state->process_list) return;
+    LVITEMW item = {0};
+    item.mask = LVIF_PARAM;
+    item.iItem = row;
+    if (!SendMessageW(state->process_list, LVM_GETITEMW, 0, (LPARAM)&item) ||
+        item.lParam < 0 || (size_t)item.lParam >= state->process_count)
+        return;
+    const LsmProcessInfo *process = &state->processes[(size_t)item.lParam];
+    const LsmProcessId pid = process->pid;
+    const LsmProcessInstanceId instance_id = process->instance_id;
+    if (pid == 0U || instance_id == 0U) return;
+
+    HMENU menu = CreatePopupMenu();
+    HMENU priority = CreatePopupMenu();
+    if (!menu || !priority) {
+        if (menu) DestroyMenu(menu);
+        if (priority) DestroyMenu(priority);
+        return;
+    }
+    static const wchar_t *const labels[] = {
+        L"High", L"Above normal", L"Normal", L"Below normal", L"Low"
+    };
+    for (size_t i = 0U; i < sizeof(labels) / sizeof(labels[0]); i++)
+        AppendMenuW(priority, MF_STRING, (UINT_PTR)(100U + i), labels[i]);
+    if (!AppendMenuW(menu, MF_POPUP, (UINT_PTR)priority, L"Set priority")) {
+        DestroyMenu(priority);
+        DestroyMenu(menu);
+        return;
+    }
+    AppendMenuW(menu, MF_STRING, 200U, L"Force end process...");
+    const UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+        point.x, point.y, 0, state->window, NULL);
+    DestroyMenu(menu);
+    if (command == 0U) return;
+    bool okay = false;
+    if (command >= 100U && command < 105U) {
+        okay = lsm_process_set_priority(pid, instance_id,
+            (LsmProcessPriority)(command - 100U));
+    } else if (command == 200U) {
+        wchar_t prompt[160];
+        (void)swprintf(prompt, sizeof(prompt) / sizeof(prompt[0]),
+            L"Force end PID %llu? Unsaved work may be lost.",
+            (unsigned long long)pid);
+        if (MessageBoxW(state->window, prompt, L"System Monitor",
+                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+            return;
+        okay = lsm_process_control(pid, instance_id,
+                                   LSM_PROCESS_CONTROL_FORCE_TERMINATE);
+    } else {
+        return;
+    }
+    if (!okay) {
+        char error[256];
+        wchar_t message[256];
+        lsm_process_error_message(error, sizeof(error));
+        text_to_wide(error, message, sizeof(message) / sizeof(message[0]));
+        MessageBoxW(state->window, message, L"Process operation failed",
+                    MB_OK | MB_ICONERROR);
+    }
+    lsm_windows_process_runtime_request(&state->process_runtime,
+                                        LSM_PROCESS_SCAN_NONE);
+}
+
 static LRESULT CALLBACK lsm_windows_window_proc(
     HWND window, UINT message, WPARAM wparam, LPARAM lparam)
 {
@@ -2919,6 +2987,30 @@ static LRESULT CALLBACK lsm_windows_window_proc(
             layout_process_list(state);
             InvalidateRect(window, NULL, FALSE);
             return 0;
+
+        case WM_CONTEXTMENU: {
+            if (!state || (HWND)wparam != state->process_list ||
+                state->active_page != LSM_TAB_PROCESSES) break;
+            POINT point = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+            int row = -1;
+            if (point.x == -1 && point.y == -1) {
+                row = ListView_GetNextItem(state->process_list, -1, LVNI_SELECTED);
+                RECT bounds;
+                if (row >= 0 && ListView_GetItemRect(state->process_list, row,
+                                                    &bounds, LVIR_BOUNDS)) {
+                    point.x = bounds.left;
+                    point.y = bounds.bottom;
+                    ClientToScreen(state->process_list, &point);
+                }
+            } else {
+                LVHITTESTINFO hit = {0};
+                hit.pt = point;
+                ScreenToClient(state->process_list, &hit.pt);
+                row = ListView_HitTest(state->process_list, &hit);
+            }
+            windows_process_menu(state, row, point);
+            return 0;
+        }
 
         case WM_NOTIFY: {
             if (!state || !state->process_list) break;
