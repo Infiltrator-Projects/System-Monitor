@@ -288,7 +288,7 @@ cxx-check:
 		exit 1; \
 	}
 
-check: docs-check installer-check build-check
+check: docs-check installer-check build-check qualification-check qualification-gui
 	@echo "All source, documentation, packaging, backend and feature checks passed."
 
 build-check: check-deps strict-check portability-check \

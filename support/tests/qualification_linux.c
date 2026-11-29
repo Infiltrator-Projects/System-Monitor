@@ -400,7 +400,8 @@ static bool persistence_contract(void)
     char error[256];
     REQUIRE(lsm_system_snapshot_write_view(&view, snapshot, error, sizeof(error)));
     REQUIRE(g_file_get_contents(snapshot, &data, NULL, NULL));
-    REQUIRE(strlen(data) > 0U);
+    REQUIRE(strstr(data, "System Monitor diagnostic snapshot") != NULL);
+    REQUIRE(strstr(data, "Memory") != NULL);
     g_free(data);
     free(monitor);
 
@@ -413,8 +414,17 @@ static bool persistence_contract(void)
     REQUIRE(lsm_process_recorder_append(recorder, &row));
     lsm_process_recorder_stop(recorder);
     REQUIRE(g_file_get_contents(recording, &data, NULL, NULL));
-    REQUIRE(strlen(data) > 0U);
+    REQUIRE(strstr(data, "Recorded process") != NULL);
+    const char *second_line = strchr(data, '\n');
+    REQUIRE(second_line != NULL && second_line[1] != '\0');
+    double cpu_value = 0.0, memory_value = 0.0;
+    REQUIRE(lsm_process_recorder_parse_metrics(second_line + 1U,
+                                                &cpu_value, &memory_value));
+    REQUIRE(approximately(cpu_value, 25.0) && approximately(memory_value, 2.0));
     g_free(data);
+    LsmProcessRecorder *duplicate = lsm_process_recorder_create(recording, &error_code);
+    REQUIRE(duplicate == NULL);
+    REQUIRE(error_code == EEXIST);
     return true;
 }
 
@@ -536,6 +546,8 @@ static bool gui_contract(void)
     drain_gui(300U);
     REQUIRE(gtk_widget_get_allocated_width(window) > 0);
     REQUIRE(gtk_widget_get_allocated_height(window) > 0);
+    REQUIRE(gtk_widget_get_allocated_width(window) <= 1024);
+    REQUIRE(gtk_widget_get_allocated_height(window) <= 768);
     lsm_app_shutdown(app);
     g_object_unref(application);
     lsm_app_free(app);

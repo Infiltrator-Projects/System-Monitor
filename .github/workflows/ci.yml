@@ -133,13 +133,13 @@ jobs:
           ulimit -s 65536
           REQUIRE_I386=1 make check
 
-      - name: Qualify production contracts independently
-        run: make -j2 qualification-check qualification-gui
-
       - name: Verify with sanitizers
         run: |
           ulimit -s 65536
           make sanitizer-check
+          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+            make BUILD_DIR=build-qualification-asan ENABLE_LTO=0 CFLAGS='-O1 -g' \
+            CC='gcc -fsanitize=address,undefined -fno-omit-frame-pointer' qualification-check
 
   linux-release:
     name: Build and qualify Linux release artifacts
@@ -177,7 +177,7 @@ jobs:
           export TSAN_OPTIONS='halt_on_error=1:second_deadlock_stack=1:ignore_noninstrumented_modules=1'
           make BUILD_DIR=build-tsan ENABLE_LTO=0 CFLAGS='-O1 -g' \
             CC='gcc -fsanitize=thread -fno-omit-frame-pointer' \
-            async-workers-smoke
+            async-workers-smoke qualification-workers
 
       - name: Build release artifacts once
         run: make -j2 release
