@@ -425,7 +425,7 @@ static bool persistence_contract(void)
     REQUIRE(columns != NULL && columns > second_line);
     REQUIRE(strcmp(columns, ",42,25.000,2.000,1048576,8192,4096,3\n") == 0);
     double cpu_value = 0.0, memory_value = 0.0;
-    REQUIRE(lsm_process_recorder_parse_metrics(second_line + 1U,
+    REQUIRE(lsm_process_recorder_parse_metrics(second_line,
                                                 &cpu_value, &memory_value));
     REQUIRE(approximately(cpu_value, 25.0) && approximately(memory_value, 2.0));
     g_free(data);
