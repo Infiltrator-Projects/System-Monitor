@@ -315,6 +315,8 @@ int main(void)
 #include "common.h"
 
 #include <errno.h>
+#include <stdatomic.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -326,19 +328,93 @@ static bool make_directory(const char *path)
     return mkdir(path, 0700) == 0 || errno == EEXIST;
 }
 
+static atomic_bool filesystem_remote_hold;
+static atomic_uint filesystem_remote_calls;
+
+static int filesystem_capacity_fixture(const char *path,
+                                        struct statvfs *information)
+{
+    if (strstr(path, "/remote")) {
+        (void)atomic_fetch_add(&filesystem_remote_calls, 1U);
+        while (atomic_load(&filesystem_remote_hold)) {
+            const struct timespec delay = {0, 1000000L};
+            (void)nanosleep(&delay, NULL);
+        }
+    }
+    return statvfs(path, information);
+}
+
+static bool check_capacity_deadline(const char *mountinfo, const char *local,
+                                    const char *remote)
+{
+    FILE *stream = fopen(mountinfo, "w");
+    if (!stream) return false;
+    const int wrote = fprintf(stream,
+        "31 20 8:1 / %s rw - ext4 /dev/sda1 rw\n"
+        "32 20 0:5 / %s rw - nfs server:/share rw\n",
+        local, remote);
+    if (fclose(stream) != 0 || wrote < 0) return false;
+
+    atomic_store(&filesystem_remote_calls, 0U);
+    atomic_store(&filesystem_remote_hold, true);
+    bool okay = true;
+    for (unsigned attempt = 0U; attempt < 2U; attempt++) {
+        LsmFilesystemInfo *items = NULL;
+        size_t count = 0U;
+        if (!lsm_filesystem_inventory_collect_with_reader(
+                &items, &count, filesystem_capacity_fixture) || count != 2U) {
+            lsm_filesystem_inventory_free(items);
+            okay = false;
+            break;
+        }
+        bool local_available = false, remote_unavailable = false;
+        for (size_t index = 0U; index < count; index++) {
+            if (strcmp(items[index].target, local) == 0)
+                local_available = items[index].capacity_available;
+            if (strcmp(items[index].target, remote) == 0)
+                remote_unavailable = !items[index].capacity_available;
+        }
+        lsm_filesystem_inventory_free(items);
+        if (!local_available || !remote_unavailable) okay = false;
+    }
+    if (atomic_load(&filesystem_remote_calls) != 1U) okay = false;
+    atomic_store(&filesystem_remote_hold, false);
+
+    /* Releasing the blocked reader must make that mount eligible again. */
+    bool recovered = false;
+    for (unsigned attempt = 0U; attempt < 100U && !recovered; attempt++) {
+        LsmFilesystemInfo *items = NULL;
+        size_t count = 0U;
+        if (lsm_filesystem_inventory_collect_with_reader(
+                &items, &count, filesystem_capacity_fixture)) {
+            for (size_t index = 0U; index < count; index++)
+                if (strcmp(items[index].target, remote) == 0 &&
+                    items[index].capacity_available)
+                    recovered = true;
+        }
+        lsm_filesystem_inventory_free(items);
+        if (!recovered) {
+            const struct timespec delay = {0, 10000000L};
+            (void)nanosleep(&delay, NULL);
+        }
+    }
+    return okay && recovered;
+}
+
 int main(void)
 {
     char root[] = "/tmp/lsm-filesystems-XXXXXX";
     if (!mkdtemp(root)) return 1;
 
-    char self[512], mount_a[512], mount_b[512], mountinfo[512];
+    char self[512], mount_a[512], mount_b[512], remote[512], mountinfo[512];
     if (!lsm_join_path(self, sizeof(self), root, "/self") ||
         !lsm_join_path(mount_a, sizeof(mount_a), root, "/storage") ||
         !lsm_join_path(mount_b, sizeof(mount_b), root, "/kernel") ||
+        !lsm_join_path(remote, sizeof(remote), root, "/remote") ||
         !lsm_join_path(mountinfo, sizeof(mountinfo), self, "/mountinfo"))
         return 2;
     if (!make_directory(self) || !make_directory(mount_a) ||
-        !make_directory(mount_b)) return 3;
+        !make_directory(mount_b) || !make_directory(remote)) return 3;
 
     FILE *stream = fopen(mountinfo, "w");
     if (!stream) return 4;
@@ -366,6 +442,7 @@ int main(void)
         }
     }
     lsm_filesystem_inventory_free(items);
+    if (!check_capacity_deadline(mountinfo, mount_a, remote)) return 13;
 
     /* A valid prefix followed by corruption must not appear as a complete
      * filesystem snapshot even when statvfs worked for the earlier mount. */
@@ -387,6 +464,7 @@ int main(void)
 
     rmdir(mount_a);
     rmdir(mount_b);
+    rmdir(remote);
     rmdir(self);
     rmdir(root);
     if (!found_storage || !found_kernel) return 9;

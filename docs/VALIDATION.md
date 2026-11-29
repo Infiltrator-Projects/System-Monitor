@@ -223,3 +223,7 @@ Release generation retrieves the exact parent and Common archives from GitHub co
 ## Offline Debian font provisioning
 
 Package assembly uses the existing pinned font manifest and shared helper to prepare a verified 23-face seed. The package owns the deterministic compressed transport, not the shared font cache. Configuration extracts into a private temporary directory, verifies all 23 hashes before invoking the original helper, then removes the temporary seed. Release qualification verifies the archived seed and installs the native Debian package in a fresh network namespace with no external network access. Package assembly may retrieve missing font assets; ordinary build and regression targets do not.
+
+## Bounded filesystem capacity sampling
+
+Mount membership is validated before any capacity work is scheduled. Local and potentially remote or userspace mounts have independent detached-worker quotas and monotonic 350 ms collection deadlines. Timed-out records retain their identity but show unavailable capacity; a blocked worker cannot write into a retired caller snapshot, consume an unlimited thread count, or repeatedly occupy new slots for the same mount identity. The storage regression injects a deliberately blocked network reader, confirms local capacity and mount membership remain available, checks in-flight deduplication across refreshes, then releases the reader and requires capacity recovery.

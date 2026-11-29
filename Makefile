@@ -364,7 +364,7 @@ metrics-suite-smoke: $(INFILTRATR_COMMON_ARCHIVE) | $(BUILD_DIR)
 storage-suite-smoke: $(INFILTRATR_COMMON_ARCHIVE) | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(GTK_CFLAGS) -Isupport/tests/compat -std=c17 $(STRICT_WARNINGS) \
 		support/tests/storage_smoke.c $(STORAGE_TEST_SOURCES) \
-		$(INFILTRATR_COMMON_ARCHIVE) -lm -o $(BUILD_DIR)/storage-suite-smoke
+		$(INFILTRATR_COMMON_ARCHIVE) -pthread -lm -o $(BUILD_DIR)/storage-suite-smoke
 	./$(BUILD_DIR)/storage-suite-smoke
 
 process-suite-smoke: $(INFILTRATR_COMMON_ARCHIVE) | $(BUILD_DIR)
@@ -613,7 +613,7 @@ sanitizer-check: check-deps $(INFILTRATR_COMMON_ARCHIVE) | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(GTK_CFLAGS) -Isupport/tests/compat -std=c17 -O1 -g \
 		-fsanitize=address,undefined -fno-omit-frame-pointer \
 		support/tests/storage_smoke.c $(STORAGE_TEST_SOURCES) \
-		$(INFILTRATR_COMMON_ARCHIVE) -lm -o $(BUILD_DIR)/storage-sanitized
+		$(INFILTRATR_COMMON_ARCHIVE) -pthread -lm -o $(BUILD_DIR)/storage-sanitized
 	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
 	UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 ./$(BUILD_DIR)/storage-sanitized
 	$(CC) $(CPPFLAGS) $(GTK_CFLAGS) -Isupport/tests/compat -std=c17 -O1 -g \
@@ -820,7 +820,7 @@ coverage-check: $(INFILTRATR_COMMON_ARCHIVE) | $(BUILD_DIR)
 		$(INFILTRATR_COMMON_ARCHIVE) -lm -o $(COVERAGE_DIR)/metrics-smoke
 	$(CC) $(CPPFLAGS) $(GTK_CFLAGS) -Isupport/tests/compat -std=c17 --coverage \
 		support/tests/storage_smoke.c $(COVERAGE_STORAGE_OBJECTS) \
-		$(INFILTRATR_COMMON_ARCHIVE) -lm -o $(COVERAGE_DIR)/storage-smoke
+		$(INFILTRATR_COMMON_ARCHIVE) -pthread -lm -o $(COVERAGE_DIR)/storage-smoke
 	$(CC) $(CPPFLAGS) $(GTK_CFLAGS) -Isupport/tests/compat -std=c17 --coverage \
 		support/tests/process_smoke.c $(COVERAGE_PROCESS_OBJECTS) \
 		$(INFILTRATR_COMMON_ARCHIVE) -lm -o $(COVERAGE_DIR)/process-smoke

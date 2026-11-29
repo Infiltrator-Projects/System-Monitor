@@ -22,6 +22,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/statvfs.h>
 
 /** One mounted filesystem and its most recent capacity snapshot. */
 typedef struct {
@@ -51,12 +52,30 @@ typedef struct {
  * @return true for a complete snapshot, including a valid empty namespace;
  *         false when mountinfo cannot be read or allocation fails.
  * Complexity: O(M log M), where M is the number of mountinfo records.
- * Thread safety: safe for concurrent callers; the function retains no globals.
- * Blocking: statvfs(3) may wait on stale remote filesystems, so interactive
- * callers should execute collection away from their presentation thread.
+ * Thread safety: safe for concurrent callers; capacity workers are globally
+ * bounded and never retain caller-owned storage. Capacity waits are bounded
+ * independently for local and potentially remote mounts; delayed values remain
+ * unavailable. Interactive callers still run collection away from presentation.
  */
 bool lsm_filesystem_inventory_collect(LsmFilesystemInfo **out_items,
                                       size_t *out_count);
+
+/** Native capacity-reader signature. A reader can remain active after timeout. */
+typedef int (*LsmFilesystemCapacityReader)(const char *path,
+                                           struct statvfs *information);
+
+/**
+ * Collect with an explicitly supplied capacity reader, using the same bounded
+ * worker scheduling and publication rules as the native statvfs entry point.
+ * @param [out] out_items Receives caller-owned snapshot storage.
+ * @param [out] out_count Receives mount record count.
+ * @param reader Thread-safe function with process-lifetime validity.
+ * @return true when mount enumeration completed; individual timed-out
+ *         or failed capacity queries are explicitly unavailable.
+ */
+bool lsm_filesystem_inventory_collect_with_reader(
+    LsmFilesystemInfo **out_items, size_t *out_count,
+    LsmFilesystemCapacityReader reader);
 
 /**
  * Release an array returned by lsm_filesystem_inventory_collect().
