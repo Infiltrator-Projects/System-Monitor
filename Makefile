@@ -299,11 +299,11 @@ clang-doc-check: | $(BUILD_DIR)
 		doc_flags="$$doc_flags -Wdocumentation-pedantic"; \
 	rm -f $$tmp; \
 	if [ -n "$(strip $(C_SOURCES))" ]; then \
-		$(CLANG) $(DOC_CPPFLAGS) $(GTK_CFLAGS) -std=c17 -Wall -Wextra \
+		$(CLANG) $(DOC_CPPFLAGS) $(patsubst -I%,-isystem %,$(GTK_CFLAGS)) -std=c17 -Wall -Wextra \
 			-Wpedantic -Werror $$doc_flags -fsyntax-only $(C_SOURCES); \
 	fi; \
 	if [ -n "$(strip $(CXX_SOURCES))" ]; then \
-		$(CLANG) $(DOC_CPPFLAGS) $(GTK_CFLAGS) -std=c++17 -Wall -Wextra \
+		$(CLANG) $(DOC_CPPFLAGS) $(patsubst -I%,-isystem %,$(GTK_CFLAGS)) -std=c++17 -Wall -Wextra \
 			-Wpedantic -Werror $$doc_flags -fsyntax-only $(CXX_SOURCES); \
 	fi; \
 	echo "Clang documentation syntax pass completed."
