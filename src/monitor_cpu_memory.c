@@ -38,9 +38,22 @@ static bool read_cpu_counters(LsmMonitor *monitor, bool initial,
                               double elapsed_seconds)
 {
     LsmCpuAccountingSample sample;
-    if (!lsm_cpu_accounting_read("/proc/stat", &sample)) return false;
     LsmLinuxMonitorBackendState *state = monitor_backend_state(monitor);
     if (!state) return false;
+    if (!lsm_cpu_accounting_read("/proc/stat", &sample)) {
+        memset(&state->cpu_accounting, 0, sizeof(state->cpu_accounting));
+        monitor->cpu.usage_available = false;
+        monitor->cpu.usage_percent = NAN;
+        monitor->cpu.user_percent = NAN;
+        monitor->cpu.kernel_percent = NAN;
+        monitor->cpu.interrupts_per_sec_available = false;
+        monitor->cpu.context_switches_per_sec_available = false;
+        monitor->cpu.interrupts_per_sec = NAN;
+        monitor->cpu.context_switches_per_sec = NAN;
+        for (size_t i = 0U; i < LSM_MAX_CPUS; i++)
+            monitor->cpu.core_usage[i] = NAN;
+        return false;
+    }
     lsm_cpu_accounting_apply(&monitor->cpu, &state->cpu_accounting, &sample,
                              initial, elapsed_seconds);
     return true;

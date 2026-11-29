@@ -157,6 +157,48 @@ static bool accounting_contract(void)
     return true;
 }
 
+static bool cpu_topology_contract(void)
+{
+    LsmCpuInfo cpu = {.logical_cores = 3U};
+    LsmCpuAccountingState state = {0};
+    LsmCpuAccountingSample sample;
+    REQUIRE(lsm_cpu_accounting_parse(
+        "cpu 100 0 0 100\ncpu0 50 0 0 50\ncpu2 50 0 0 50\nintr 100\nctxt 10\n",
+        &sample));
+    lsm_cpu_accounting_apply(&cpu, &state, &sample, true, 1.0);
+    REQUIRE(!cpu.usage_available && isnan(cpu.core_usage[1]));
+    REQUIRE(lsm_cpu_accounting_parse(
+        "cpu 150 0 0 150\ncpu0 75 0 0 75\ncpu1 900 0 0 100\ncpu2 75 0 0 75\nctxt 20\n",
+        &sample));
+    lsm_cpu_accounting_apply(&cpu, &state, &sample, false, 2.0);
+    REQUIRE(cpu.usage_available && approximately(cpu.usage_percent, 50.0));
+    REQUIRE(approximately(cpu.core_usage[0], 50.0));
+    REQUIRE(isnan(cpu.core_usage[1]));
+    REQUIRE(approximately(cpu.core_usage[2], 50.0));
+    REQUIRE(!cpu.interrupts_per_sec_available);
+    REQUIRE(cpu.context_switches_per_sec_available &&
+            approximately(cpu.context_switches_per_sec, 5.0));
+    REQUIRE(lsm_cpu_accounting_parse(
+        "cpu 200 0 0 200\ncpu0 100 0 0 100\ncpu1 925 0 0 125\nintr 300\n",
+        &sample));
+    lsm_cpu_accounting_apply(&cpu, &state, &sample, false, 1.0);
+    REQUIRE(approximately(cpu.core_usage[1], 50.0));
+    REQUIRE(isnan(cpu.core_usage[2]));
+    REQUIRE(!cpu.interrupts_per_sec_available && !cpu.context_switches_per_sec_available);
+    REQUIRE(lsm_cpu_accounting_parse(
+        "cpu 250 0 0 250\ncpu0 125 0 0 125\ncpu2 5000 0 0 6000\nintr 320\nctxt 40\n",
+        &sample));
+    lsm_cpu_accounting_apply(&cpu, &state, &sample, false, 2.0);
+    REQUIRE(isnan(cpu.core_usage[1]) && isnan(cpu.core_usage[2]));
+    REQUIRE(cpu.interrupts_per_sec_available &&
+            approximately(cpu.interrupts_per_sec, 10.0));
+    REQUIRE(!cpu.context_switches_per_sec_available);
+    REQUIRE(!lsm_cpu_accounting_parse("cpu 18446744073709551615 1 0 1\n", &sample));
+    REQUIRE(!lsm_cpu_accounting_parse("cpu 1 0 1 4 malformed\n", &sample));
+    REQUIRE(!lsm_cpu_accounting_parse("cpu 1 0 1 4\ncpu 2 0 2 8\n", &sample));
+    return true;
+}
+
 static bool memory_inventory_contract(void)
 {
     /* SMBIOS type 17, independently encoded little-endian records. The first
@@ -632,7 +674,8 @@ int main(int argc, char **argv)
         {"history, snapshot and recording persistence", persistence_contract},
         {"XDG startup round trip and write containment", startup_contract},
         {"thermal and GPU availability policy", capability_contract},
-        {"SMBIOS exact memory inventory and every truncated prefix", memory_inventory_contract}
+        {"SMBIOS exact memory inventory and every truncated prefix", memory_inventory_contract},
+        {"CPU hotplug baselines, missing event counters and overflow", cpu_topology_contract}
     };
     unsigned failures = 0U, executed = 0U;
     for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {

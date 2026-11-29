@@ -30,12 +30,21 @@ static bool parse_cpu_row(const char *line, LsmCpuCounters *counter)
 
     uint64_t fields[8] = {0U};
     size_t count = 0U;
-    while (count < 8U && lsm_parse_u64_token(&cursor, 10U, &fields[count])) count++;
+    while (*cursor) {
+        while (lsm_ascii_is_space((unsigned char)*cursor)) cursor++;
+        if (!*cursor) break;
+        uint64_t value = 0U;
+        if (!lsm_parse_u64_token(&cursor, 10U, &value)) return false;
+        if (*cursor && !lsm_ascii_is_space((unsigned char)*cursor)) return false;
+        if (count < 8U) fields[count] = value;
+        count++;
+    }
     if (count < 4U) return false;
 
     memset(counter, 0, sizeof(*counter));
-    for (size_t index = 0U; index < count; index++)
-        counter->total = lsm_u64_add_saturating(counter->total, fields[index]);
+    for (size_t index = 0U; index < 8U; index++)
+        if (!lsm_u64_add_checked(counter->total, fields[index], &counter->total))
+            return false;
     counter->idle = lsm_u64_add_saturating(fields[3], fields[4]);
     counter->user = lsm_u64_add_saturating(fields[0], fields[1]);
     counter->kernel = fields[2];
@@ -70,7 +79,9 @@ static bool cpu_accounting_parse_mutable(
             LsmCpuCounters counter;
             if (!parse_cpu_row(line, &counter)) continue;
             if (lsm_ascii_is_space((unsigned char)line[3])) {
+                if (aggregate_found) return false;
                 sample->cpus[0] = counter;
+                sample->present[0] = true;
                 if (sample->cpu_count == 0U) sample->cpu_count = 1U;
                 aggregate_found = true;
             } else {
@@ -81,14 +92,18 @@ static bool cpu_accounting_parse_mutable(
                     parsed_index >= LSM_MAX_CPUS)
                     continue;
                 const size_t index = (size_t)parsed_index;
+                if (sample->present[index + 1U]) return false;
                 sample->cpus[index + 1U] = counter;
+                sample->present[index + 1U] = true;
                 if (sample->cpu_count < index + 2U)
                     sample->cpu_count = index + 2U;
             }
         } else if (lsm_string_starts_with(line, "intr")) {
-            (void)parse_named_counter(line, "intr", &sample->interrupts);
+            sample->interrupts_present =
+                parse_named_counter(line, "intr", &sample->interrupts);
         } else if (lsm_string_starts_with(line, "ctxt")) {
-            (void)parse_named_counter(line, "ctxt", &sample->context_switches);
+            sample->context_switches_present =
+                parse_named_counter(line, "ctxt", &sample->context_switches);
         }
     }
     return aggregate_found;
@@ -137,8 +152,8 @@ void lsm_cpu_accounting_apply(LsmCpuInfo *cpu,
                               bool initial, double elapsed_seconds)
 {
     if (!cpu || !state || !sample || sample->cpu_count == 0U) return;
-    const size_t usable = sample->cpu_count < (size_t)cpu->logical_cores + 1U
-        ? sample->cpu_count : (size_t)cpu->logical_cores + 1U;
+    const size_t usable = sample->cpu_count < LSM_MAX_CPUS + 1U
+        ? sample->cpu_count : LSM_MAX_CPUS + 1U;
     /* A reset must not retain the preceding busy sample. Idle includes
      * iowait, which Linux can decrease; reject that interval instead of
      * interpreting the failed delta as zero idle (100% busy). */
@@ -148,13 +163,16 @@ void lsm_cpu_accounting_apply(LsmCpuInfo *cpu,
     cpu->usage_available = false;
     for (size_t index = 0U; index < LSM_MAX_CPUS; index++)
         cpu->core_usage[index] = NAN;
-    for (size_t index = 0U;
-         index < usable && index < LSM_MAX_CPUS + 1U; index++) {
+    for (size_t index = 0U; index < LSM_MAX_CPUS + 1U; index++) {
+        if (index >= usable || !sample->present[index]) {
+            state->previous_present[index] = false;
+            continue;
+        }
         const LsmCpuCounters *current = &sample->cpus[index];
         const LsmCpuCounters *previous = &state->previous[index];
         uint64_t total_delta = 0U;
         uint64_t idle_delta = 0U;
-        if (!initial &&
+        if (!initial && state->previous_present[index] &&
             lsm_u64_counter_delta(current->total, previous->total,
                                   &total_delta) &&
             lsm_u64_counter_delta(current->idle, previous->idle,
@@ -177,22 +195,27 @@ void lsm_cpu_accounting_apply(LsmCpuInfo *cpu,
             }
         }
         state->previous[index] = *current;
+        state->previous_present[index] = true;
     }
 
     cpu->interrupt_count = sample->interrupts;
     cpu->context_switch_count = sample->context_switches;
     cpu->interrupts_per_sec_available = false;
     cpu->context_switches_per_sec_available = false;
-    if (!initial && state->scheduler_events_initialized &&
-        isfinite(elapsed_seconds) && elapsed_seconds > 0.0) {
-        cpu->interrupts_per_sec_available = lsm_u64_counter_rate(
-            sample->interrupts, state->previous_interrupt_count, 1.0L,
-            elapsed_seconds, &cpu->interrupts_per_sec);
-        cpu->context_switches_per_sec_available = lsm_u64_counter_rate(
-            sample->context_switches, state->previous_context_switch_count,
-            1.0L, elapsed_seconds, &cpu->context_switches_per_sec);
+    cpu->interrupts_per_sec = NAN;
+    cpu->context_switches_per_sec = NAN;
+    if (!initial && isfinite(elapsed_seconds) && elapsed_seconds > 0.0) {
+        if (sample->interrupts_present && state->interrupts_initialized)
+            cpu->interrupts_per_sec_available = lsm_u64_counter_rate(
+                sample->interrupts, state->previous_interrupt_count, 1.0L,
+                elapsed_seconds, &cpu->interrupts_per_sec);
+        if (sample->context_switches_present && state->context_switches_initialized)
+            cpu->context_switches_per_sec_available = lsm_u64_counter_rate(
+                sample->context_switches, state->previous_context_switch_count,
+                1.0L, elapsed_seconds, &cpu->context_switches_per_sec);
     }
     state->previous_interrupt_count = sample->interrupts;
     state->previous_context_switch_count = sample->context_switches;
-    state->scheduler_events_initialized = true;
+    state->interrupts_initialized = sample->interrupts_present;
+    state->context_switches_initialized = sample->context_switches_present;
 }

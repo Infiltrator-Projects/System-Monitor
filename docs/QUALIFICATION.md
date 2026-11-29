@@ -8,7 +8,7 @@ No check is considered passed merely because it was implemented or compiled.
 
 | Contract | New qualification coverage | Outstanding independent evidence |
 | --- | --- | --- |
-| CPU accounting | Baseline, known arithmetic, idle, counter rollback, malformed record | Per-core holes, overflow, hotplug, workload comparison |
+| CPU accounting | Baseline, known arithmetic, idle, counter rollback, malformed record | New per-core disappearance/reappearance, overflow and missing event fixtures pending execution; native workload comparison |
 | Memory | Exact kernel total, fixture availability, native consistency | All accounting fields, overflow boundaries; new exact SMBIOS inventory and truncated-table rejection pending execution |
 | Storage | Sector conversion, latency, activity, counter rollback | Physical topology changes, device identity and real I/O load |
 | Network | Native inventory bounds | Independent interface counters, loopback workload, link transitions |

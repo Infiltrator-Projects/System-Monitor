@@ -30,7 +30,9 @@ typedef struct {
     LsmCpuCounters previous[LSM_MAX_CPUS + 1U];
     uint64_t previous_interrupt_count;
     uint64_t previous_context_switch_count;
-    bool scheduler_events_initialized;
+    bool previous_present[LSM_MAX_CPUS + 1U]; /**< Consecutive per-CPU observations. */
+    bool interrupts_initialized; /**< Previous interrupt counter was observed. */
+    bool context_switches_initialized; /**< Previous context-switch counter was observed. */
 } LsmCpuAccountingState;
 
 /** One bounded snapshot parsed from procfs stat data. */
@@ -39,6 +41,9 @@ typedef struct {
     size_t cpu_count;
     uint64_t interrupts;
     uint64_t context_switches;
+    bool present[LSM_MAX_CPUS + 1U]; /**< Native CPU rows present in this sample. */
+    bool interrupts_present; /**< Valid aggregate interrupt counter. */
+    bool context_switches_present; /**< Valid context-switch counter. */
 } LsmCpuAccountingSample;
 
 /**
@@ -64,8 +69,9 @@ bool lsm_cpu_accounting_read(const char *path,
 /**
  * Apply a parsed scheduler sample to retained CPU state.
  *
- * Initial samples and counter rollbacks publish zero usage and establish the
- * next baseline. I/O-wait rollback invalidates utilisation for that interval.
+ * Initial samples, missing CPUs, and counter rollbacks publish unavailable
+ * utilisation and establish the next baseline. A reappearing CPU needs two
+ * consecutive observations. Scheduler event counters have independent validity.
  *
  * @param [in,out] cpu Published CPU metrics.
  * @param [in,out] state Private retained counter baselines.
