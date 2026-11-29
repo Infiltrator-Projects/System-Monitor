@@ -40,7 +40,7 @@ static unsigned error_count;
 static const char *const maintained_markdown[] = {
     "README.md", "docs/PHILOSOPHY.md", "docs/CHANGELOG.md", ".github/CONTRIBUTING.md",
     ".github/SECURITY.md", "docs/ARCHITECTURE.md", "docs/VALIDATION.md",
-    "docs/HARDWARE.md", "docs/README.md", ".github/CODE_OF_CONDUCT.md"
+    "docs/HARDWARE.md", "docs/QUALIFICATION.md", "docs/README.md", ".github/CODE_OF_CONDUCT.md"
 };
 
 #if defined(__GNUC__) || defined(__clang__)
