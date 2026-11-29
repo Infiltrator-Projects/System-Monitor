@@ -207,3 +207,7 @@ Native installation delegates package replacement to a single `dpkg --install`
 operation. Removing the working package first is prohibited because it creates
 an unnecessary failure window. This does not imply fully transactional rollback
 of failed Debian maintainer scripts: their recovery remains dpkg-owned.
+
+## Linux efficiency-mode restoration
+
+The process smoke test requires exact CPU-priority restoration after successful activation, rejects disable without a captured process instance, and verifies that activation never raises an already lower-priority process. When the kernel will not permit restoring the prior nice value, activation must fail before modifying scheduling state. The regression exercises both the permission-dependent path and a child already at low priority; an accepted activation may no longer pass with a failed restore.

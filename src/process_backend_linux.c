@@ -30,6 +30,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/capability.h>
 #include <math.h>
 #include <pwd.h>
 #include <sched.h>
@@ -160,6 +161,8 @@ static LsmProcessPriority priority_from_nice(int nice_value)
     if (nice_value <= 10) return LSM_PROCESS_PRIORITY_BELOW_NORMAL;
     return LSM_PROCESS_PRIORITY_LOW;
 }
+
+static bool efficiency_mode_active(pid_t pid, LsmProcessInstanceId instance_id);
 
 static int nice_from_priority(LsmProcessPriority priority)
 {
@@ -1037,7 +1040,7 @@ size_t lsm_process_scan(LsmProcessBackend *backend,
         if (!read_process_stat(pid, &process, &native_stat)) continue;
         process.instance_id = native_stat.start_ticks;
         process.priority = priority_from_nice(native_stat.nice_value);
-        process.efficiency_mode = native_stat.nice_value >= 10;
+        process.efficiency_mode = efficiency_mode_active(pid, process.instance_id);
 
         PreviousProcessSample *sample = find_or_create_sample(
             backend, searchable_sample_count, pid);
@@ -1365,12 +1368,36 @@ static LsmEfficiencyRestoreState *efficiency_restore_reserve(
     return NULL;
 }
 
-static void efficiency_restore_remove(pid_t pid,
-                                      LsmProcessInstanceId instance_id)
+static bool efficiency_mode_active(pid_t pid, LsmProcessInstanceId instance_id)
 {
-    LsmEfficiencyRestoreState *state =
-        efficiency_restore_find(pid, instance_id);
-    if (state) memset(state, 0, sizeof(*state));
+    efficiency_restore_lock_acquire();
+    const bool active = efficiency_restore_find(pid, instance_id) != NULL;
+    efficiency_restore_lock_release();
+    return active;
+}
+
+/* Linux permits a decrease in nice only within the target's RLIMIT_NICE,
+ * or with CAP_SYS_NICE. Refuse an irreversible change before touching I/O. */
+static bool efficiency_can_restore_nice(pid_t pid, int original_nice)
+{
+    struct rlimit limit;
+    if (prlimit(pid, RLIMIT_NICE, NULL, &limit) == 0 &&
+        (limit.rlim_cur == RLIM_INFINITY ||
+         limit.rlim_cur >= (rlim_t)(20 - original_nice)))
+        return true;
+#ifdef SYS_capget
+    struct __user_cap_header_struct header = {
+        .version = _LINUX_CAPABILITY_VERSION_3,
+        .pid = 0
+    };
+    struct __user_cap_data_struct data[2] = {{0}};
+    if (syscall(SYS_capget, &header, data) == 0 &&
+        (data[CAP_SYS_NICE / 32].effective &
+         (UINT32_C(1) << (CAP_SYS_NICE % 32))) != 0U)
+        return true;
+#endif
+    errno = EPERM;
+    return false;
 }
 
 bool lsm_process_set_efficiency(LsmProcessId process_id,
@@ -1384,101 +1411,107 @@ bool lsm_process_set_efficiency(LsmProcessId process_id,
         return false;
     }
 
-    if (enabled) {
-        errno = 0;
-        const int original_nice = getpriority(PRIO_PROCESS, (id_t)pid);
-        if (errno != 0) return false;
-
-        int original_ioprio = 0;
-        bool have_original_ioprio = false;
-#ifdef SYS_ioprio_get
-        errno = 0;
-        const long current_ioprio =
-            syscall(SYS_ioprio_get, IOPRIO_WHO_PROCESS, pid);
-        if (current_ioprio >= 0) {
-            original_ioprio = (int)current_ioprio;
-            have_original_ioprio = true;
-        }
-#endif
-
-        efficiency_restore_lock_acquire();
-        LsmEfficiencyRestoreState *state =
-            efficiency_restore_find(pid, instance_id);
-        const bool already_captured = state != NULL;
-        if (!state) state = efficiency_restore_reserve(pid, instance_id);
-        if (!state) {
-            efficiency_restore_lock_release();
-            errno = ENOSPC;
-            return false;
-        }
-        if (!already_captured) {
-            state->original_nice = original_nice;
-            state->original_ioprio = original_ioprio;
-            state->restore_ioprio = false;
-        }
-        efficiency_restore_lock_release();
-
-        bool io_changed = false;
-#ifdef SYS_ioprio_set
-        if (have_original_ioprio) {
-            const int idle_ioprio = LSM_IOPRIO_VALUE(IOPRIO_CLASS_IDLE, 0);
-            io_changed =
-                syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, pid,
-                        idle_ioprio) == 0;
-        }
-#endif
-        if (io_changed && !already_captured) {
-            efficiency_restore_lock_acquire();
-            state = efficiency_restore_find(pid, instance_id);
-            if (state) state->restore_ioprio = true;
-            efficiency_restore_lock_release();
-        }
-
-        if (setpriority(PRIO_PROCESS, (id_t)pid, 10) != 0) {
-            const int failure = errno ? errno : EACCES;
-#ifdef SYS_ioprio_set
-            if (io_changed && have_original_ioprio)
-                (void)syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, pid,
-                              original_ioprio);
-#endif
-            if (!already_captured) {
-                efficiency_restore_lock_acquire();
-                efficiency_restore_remove(pid, instance_id);
-                efficiency_restore_lock_release();
-            }
-            errno = failure;
-            return false;
-        }
-        return true;
-    }
-
-    LsmEfficiencyRestoreState saved = {
-        .pid = pid,
-        .instance_id = instance_id,
-        .original_nice = 0,
-        .original_ioprio = LSM_IOPRIO_VALUE(IOPRIO_CLASS_BE, 4),
-        .restore_ioprio = true,
-        .captured = false
-    };
     efficiency_restore_lock_acquire();
     LsmEfficiencyRestoreState *state =
         efficiency_restore_find(pid, instance_id);
-    if (state) saved = *state;
-    efficiency_restore_lock_release();
+    int failure = 0;
 
-#ifdef SYS_ioprio_set
-    if (saved.restore_ioprio &&
-        syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, pid,
-                saved.original_ioprio) != 0)
-        return false;
+    if (enabled) {
+        if (state) goto done;
+        errno = 0;
+        const int original_nice = getpriority(PRIO_PROCESS, (id_t)pid);
+        if (errno != 0) {
+            failure = errno;
+            goto done;
+        }
+        const int target_nice = original_nice < 10 ? 10 : original_nice;
+        if (target_nice != original_nice &&
+            !efficiency_can_restore_nice(pid, original_nice)) {
+            failure = errno;
+            goto done;
+        }
+        state = efficiency_restore_reserve(pid, instance_id);
+        if (!state) {
+            failure = ENOSPC;
+            goto done;
+        }
+        state->original_nice = original_nice;
+
+        /* Preserve a pre-existing realtime/idle I/O policy. Only ordinary
+         * best-effort or inherited policies are lowered by this mode. */
+#if defined(SYS_ioprio_get) && defined(SYS_ioprio_set)
+        const long current_ioprio =
+            syscall(SYS_ioprio_get, IOPRIO_WHO_PROCESS, pid);
+        if (current_ioprio >= 0) {
+            const int io_class = (int)current_ioprio >> IOPRIO_CLASS_SHIFT;
+            if (io_class == 0 || io_class == IOPRIO_CLASS_BE) {
+                if (!process_identity_pid(process_id, instance_id, &pid) ||
+                    syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, pid,
+                            LSM_IOPRIO_VALUE(IOPRIO_CLASS_IDLE, 0)) != 0) {
+                    failure = errno;
+                    memset(state, 0, sizeof(*state));
+                    goto done;
+                }
+                state->original_ioprio = (int)current_ioprio;
+                state->restore_ioprio = true;
+            }
+        }
 #endif
-    if (setpriority(PRIO_PROCESS, (id_t)pid, saved.original_nice) != 0)
-        return false;
+        if (target_nice != original_nice &&
+            (!process_identity_pid(process_id, instance_id, &pid) ||
+             setpriority(PRIO_PROCESS, (id_t)pid, target_nice) != 0)) {
+            failure = errno;
+#if defined(SYS_ioprio_set)
+            if (state->restore_ioprio &&
+                process_identity_pid(process_id, instance_id, &pid) &&
+                syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, pid,
+                        state->original_ioprio) != 0)
+                goto done; /* Retain the actual outstanding restore state. */
+#endif
+            memset(state, 0, sizeof(*state));
+        }
+        goto done;
+    }
 
-    efficiency_restore_lock_acquire();
-    efficiency_restore_remove(pid, instance_id);
+    /* A low nice value is not an ownership token. Never invent restoration
+     * settings for a process that this monitor did not modify. */
+    if (!state) {
+        failure = ENOENT;
+        goto done;
+    }
+    if (!process_identity_pid(process_id, instance_id, &pid)) {
+        failure = errno;
+        goto done;
+    }
+    errno = 0;
+    const int current_nice = getpriority(PRIO_PROCESS, (id_t)pid);
+    if (errno != 0) {
+        failure = errno;
+        goto done;
+    }
+    if (current_nice != state->original_nice &&
+        setpriority(PRIO_PROCESS, (id_t)pid, state->original_nice) != 0) {
+        failure = errno;
+        goto done;
+    }
+#if defined(SYS_ioprio_set)
+    if (state->restore_ioprio &&
+        (!process_identity_pid(process_id, instance_id, &pid) ||
+         syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, pid,
+                 state->original_ioprio) != 0)) {
+        failure = errno;
+        if (current_nice != state->original_nice &&
+            process_identity_pid(process_id, instance_id, &pid))
+            (void)setpriority(PRIO_PROCESS, (id_t)pid, current_nice);
+        goto done;
+    }
+#endif
+    memset(state, 0, sizeof(*state));
+
+done:
     efficiency_restore_lock_release();
-    return true;
+    errno = failure;
+    return failure == 0;
 }
 
 size_t lsm_process_affinity_get(LsmProcessId process_id,

@@ -935,45 +935,59 @@ int main(void)
         waitpid(child, NULL, 0);
         return 1;
     }
-    if (!lsm_process_set_efficiency(child, child_instance_id, true)) {
-        perror("lsm_process_set_efficiency");
-        kill(child, SIGKILL);
-        waitpid(child, NULL, 0);
-        return 1;
-    }
+    errno = 0;
+    if (lsm_process_set_efficiency(child, child_instance_id, false) ||
+        errno != ENOENT)
+        goto efficiency_failure;
 
+    errno = 0;
+    const bool enabled =
+        lsm_process_set_efficiency(child, child_instance_id, true);
+    const int enable_error = errno;
     errno = 0;
     int priority = getpriority(PRIO_PROCESS, child);
-    if (errno != 0 || priority < 10) {
-        fprintf(stderr, "unexpected nice value: %d (errno=%d)\n", priority, errno);
-        kill(child, SIGKILL);
-        waitpid(child, NULL, 0);
-        return 1;
+    if (errno != 0) goto efficiency_failure;
+    if (enabled) {
+        if (priority != (original_priority < 10 ? 10 : original_priority) ||
+            !lsm_process_set_efficiency(child, child_instance_id, false))
+            goto efficiency_failure;
+        errno = 0;
+        if (getpriority(PRIO_PROCESS, child) != original_priority ||
+            errno != 0)
+            goto efficiency_failure;
+    } else if (enable_error != EPERM || priority != original_priority) {
+        goto efficiency_failure;
     }
 
+    /* Even without CAP_SYS_NICE, an already low-priority child must be
+     * manageable without raising its priority or inventing restore values. */
+    if (original_priority < 15 &&
+        setpriority(PRIO_PROCESS, child, 15) != 0)
+        goto efficiency_failure;
     errno = 0;
-    const bool disabled =
-        lsm_process_set_efficiency(child, child_instance_id, false);
-    const int disable_error = errno;
+    priority = getpriority(PRIO_PROCESS, child);
+    if (errno != 0 || priority < 15 ||
+        !lsm_process_set_efficiency(child, child_instance_id, true))
+        goto efficiency_failure;
     errno = 0;
-    const int restored_priority = getpriority(PRIO_PROCESS, child);
-    if (errno != 0 ||
-        (disabled && restored_priority != original_priority) ||
-        (!disabled && disable_error == 0)) {
-        fprintf(stderr,
-                "Efficiency disable reporting/restoration was inconsistent: "
-                "ok=%d before=%d after=%d error=%d\n",
-                disabled ? 1 : 0, original_priority, restored_priority,
-                disable_error);
-        kill(child, SIGKILL);
-        waitpid(child, NULL, 0);
-        return 1;
-    }
+    if (getpriority(PRIO_PROCESS, child) != priority || errno != 0 ||
+        !lsm_process_set_efficiency(child, child_instance_id, false))
+        goto efficiency_failure;
+    errno = 0;
+    if (getpriority(PRIO_PROCESS, child) != priority || errno != 0)
+        goto efficiency_failure;
 
     kill(child, SIGKILL);
     waitpid(child, NULL, 0);
     puts("Efficiency mode smoke test passed.");
     return 0;
+
+efficiency_failure:
+    fputs("Efficiency mode failed its non-destructive restoration contract.\n",
+          stderr);
+    kill(child, SIGKILL);
+    waitpid(child, NULL, 0);
+    return 1;
 }
 
 #undef main
