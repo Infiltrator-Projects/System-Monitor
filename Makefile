@@ -663,15 +663,15 @@ installer-check: $(NATIVE_SAFETY_CHECKER) $(NATIVE_INSTALLER_BUILDER) \
 	./$(INSTALL_BOOTSTRAP) --help >/dev/null
 	./$(NATIVE_INSTALLER) --help >/dev/null
 	./$(NATIVE_SAFETY_CHECKER) ./$(NATIVE_INSTALLER_TEST)
-	@set -eu; digest=$(printf 'installer fixture' | sha256sum | cut -d ' ' -f1); \
+	@set -eu; digest=$$(printf 'installer fixture' | sha256sum | cut -d ' ' -f1); \
 		if env -u LSM_SOURCE_ARCHIVE_SHA256 -u LSM_COMMON_ARCHIVE_SHA256 \
 			./$(NATIVE_INSTALLER_BUILDER) $(BUILD_DIR)/native-installer-smoke-a.run >/dev/null 2>&1; then \
 			echo "Installer generation accepted missing archive digests." >&2; exit 1; \
 		fi; \
 		for suffix in a b; do \
-			LSM_SOURCE_ARCHIVE_SHA256="$digest" LSM_COMMON_ARCHIVE_SHA256="$digest" \
+			LSM_SOURCE_ARCHIVE_SHA256="$$digest" LSM_COMMON_ARCHIVE_SHA256="$$digest" \
 			SOURCE_DATE_EPOCH=$(DIST_SOURCE_DATE_EPOCH) ./$(NATIVE_INSTALLER_BUILDER) \
-				$(BUILD_DIR)/native-installer-smoke-$suffix.run >/dev/null; \
+				$(BUILD_DIR)/native-installer-smoke-$$suffix.run >/dev/null; \
 		done
 	cmp -s $(BUILD_DIR)/native-installer-smoke-a.run \
 		$(BUILD_DIR)/native-installer-smoke-b.run
@@ -682,20 +682,20 @@ installer-check: $(NATIVE_SAFETY_CHECKER) $(NATIVE_INSTALLER_BUILDER) \
 	@grep -Fq 'https://codeload.github.com/Infiltrator-Projects/Libraries/tar.gz/' $(BUILD_DIR)/native-installer-smoke-a.run
 	@grep -Fq 'download_archive ' $(BUILD_DIR)/native-installer-smoke-a.run
 	@grep -Fq 'tar -tzf ' $(BUILD_DIR)/native-installer-smoke-a.run
-	@set -eu; fixture=$(mktemp -d); trap 'rm -rf "$fixture"' EXIT; \
-		mkdir "$fixture/payload" "$fixture/bin"; \
-		printf '1.0.0\n' > "$fixture/payload/VERSION"; \
-		tar -czf "$fixture/wrong.tar.gz" -C "$fixture" payload; \
-		printf '%s\n' '#!/bin/sh' 'while [ "$#" -gt 0 ]; do' \
-			'if [ "$1" = --output ]; then shift; exec /bin/cp "$LSM_TEST_WRONG_ARCHIVE" "$1"; fi' \
-			'shift; done; exit 1' > "$fixture/bin/curl"; \
-		chmod +x "$fixture/bin/curl"; \
-		root_mode=; if [ "$(id -u)" -eq 0 ]; then root_mode=--system-package-mode; fi; \
-		if LSM_TEST_WRONG_ARCHIVE="$fixture/wrong.tar.gz" PATH="$fixture/bin:$PATH" \
-			/bin/bash $(BUILD_DIR)/native-installer-smoke-a.run $root_mode > "$fixture/log" 2>&1; then \
+	@set -eu; fixture=$$(mktemp -d); trap 'rm -rf "$$fixture"' EXIT; \
+		mkdir "$$fixture/payload" "$$fixture/bin"; \
+		printf '1.0.0\n' > "$$fixture/payload/VERSION"; \
+		tar -czf "$$fixture/wrong.tar.gz" -C "$$fixture" payload; \
+		printf '%s\n' '#!/bin/sh' 'while [ "$$#" -gt 0 ]; do' \
+			'if [ "$$1" = --output ]; then shift; exec /bin/cp "$$LSM_TEST_WRONG_ARCHIVE" "$$1"; fi' \
+			'shift; done; exit 1' > "$$fixture/bin/curl"; \
+		chmod +x "$$fixture/bin/curl"; \
+		root_mode=; if [ "$$(id -u)" -eq 0 ]; then root_mode=--system-package-mode; fi; \
+		if LSM_TEST_WRONG_ARCHIVE="$$fixture/wrong.tar.gz" PATH="$$fixture/bin:$$PATH" \
+			/bin/bash $(BUILD_DIR)/native-installer-smoke-a.run $$root_mode > "$$fixture/log" 2>&1; then \
 			echo "Installer accepted a valid tar archive with the wrong digest." >&2; exit 1; \
 		fi; \
-		grep -Fq 'Unable to download the release source' "$fixture/log"
+		grep -Fq 'Unable to download the release source' "$$fixture/log"
 	rm -f $(BUILD_DIR)/native-installer-smoke-a.run \
 		$(BUILD_DIR)/native-installer-smoke-b.run
 	@! grep -Eq 'cp[[:space:]]+-a[[:space:]].*/\.[[:space:]]+/' $(INSTALL_BOOTSTRAP)
@@ -716,19 +716,19 @@ installer-check: $(NATIVE_SAFETY_CHECKER) $(NATIVE_INSTALLER_BUILDER) \
 	@echo "Native installer passed source, package and fixed-privilege-boundary checks."
 
 native-installer: common-check $(NATIVE_INSTALLER_BUILDER)
-	@set -eu; work=$(mktemp -d); trap 'rm -rf "$work"' EXIT; \
-		source_revision=$(git rev-parse --verify HEAD); \
-		common_revision=$(git rev-parse --verify HEAD:src/infiltratr-common); \
-		for item in "System-Monitor:$source_revision:source" "Libraries:$common_revision:common"; do \
+	@set -eu; work=$$(mktemp -d); trap 'rm -rf "$$work"' EXIT; \
+		source_revision=$$(git rev-parse --verify HEAD); \
+		common_revision=$$(git rev-parse --verify HEAD:src/infiltratr-common); \
+		for item in "System-Monitor:$$source_revision:source" "Libraries:$$common_revision:common"; do \
 			repo=$${item%%:*}; rest=$${item#*:}; revision=$${rest%%:*}; name=$${rest#*:}; \
 			curl --fail --show-error --location --proto '=https' --proto-redir '=https' \
 				--connect-timeout 20 --max-time 180 --retry 3 \
-				"https://codeload.github.com/Infiltrator-Projects/$repo/tar.gz/$revision" \
-				--output "$work/$name.tar.gz"; \
-			tar -tzf "$work/$name.tar.gz" >/dev/null; \
+				"https://codeload.github.com/Infiltrator-Projects/$$repo/tar.gz/$$revision" \
+				--output "$$work/$$name.tar.gz"; \
+			tar -tzf "$$work/$$name.tar.gz" >/dev/null; \
 		done; \
-		LSM_SOURCE_ARCHIVE_SHA256=$(sha256sum "$work/source.tar.gz" | cut -d ' ' -f1) \
-		LSM_COMMON_ARCHIVE_SHA256=$(sha256sum "$work/common.tar.gz" | cut -d ' ' -f1) \
+		LSM_SOURCE_ARCHIVE_SHA256=$$(sha256sum "$$work/source.tar.gz" | cut -d ' ' -f1) \
+		LSM_COMMON_ARCHIVE_SHA256=$$(sha256sum "$$work/common.tar.gz" | cut -d ' ' -f1) \
 		SOURCE_DATE_EPOCH=$(DIST_SOURCE_DATE_EPOCH) ./$(NATIVE_INSTALLER_BUILDER)
 
 native-command-audit:
