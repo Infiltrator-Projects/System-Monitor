@@ -215,3 +215,7 @@ The process smoke test requires exact CPU-priority restoration after successful 
 ## Windows handle-bound process operations
 
 The native backend probe creates a disposable child process, verifies that a stale creation-time identity cannot change its priority or terminate it, applies a native priority class, round-trips its affinity on single-group hosts, and verifies forced termination. The portable affinity mask cannot describe multiple processor groups, so that boundary rejects the operation. The Windows Processes list exposes priority and explicit forced termination through a context menu; it captures the instance token before any nested menu or confirmation loop. Unix nice values, graceful termination, suspension, tree operations and efficiency policy remain separate unsupported contracts in this revision.
+
+## Native source archive integrity
+
+Release generation retrieves the exact parent and Common archives from GitHub codeload, records their SHA-256 digests in the small native installer, and requires successful independent verification before extracting or executing either archive. Missing or malformed digests prevent generator output. The offline installer regression generates deterministic fixtures and rejects a structurally valid tar archive with the wrong digest. An upstream byte-level archive regeneration requires a newly qualified installer; the installer never falls back to an unverified download.

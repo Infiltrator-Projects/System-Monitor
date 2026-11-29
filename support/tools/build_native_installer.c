@@ -4,7 +4,8 @@
  * @brief Generate a small installer that downloads its exact release source.
  *
  * The generated Bash entry point carries only the release version and the
- * parent and Common commit identities. It downloads both HTTPS source archives
+ * parent and Common commit identities and expected SHA-256 archive digests.
+ * It downloads both HTTPS source archives
  * before handing compilation and package installation to the existing native
  * installer. Source bytes are never appended to the executable script. Release
  * generation requires a Git checkout so the parent gitlink remains the sole
@@ -65,6 +66,7 @@ static const char installer_body[] =
     "    exit 1\n"
     "fi\n"
     "command -v tar >/dev/null 2>&1 || { printf 'The installer requires tar.\\n' >&2; exit 1; }\n"
+    "command -v sha256sum >/dev/null 2>&1 || { printf 'The installer requires sha256sum.\\n' >&2; exit 1; }\n"
     "\n"
     "download_once() {\n"
     "    local url=\"$1\" destination=\"$2\"\n"
@@ -81,10 +83,12 @@ static const char installer_body[] =
     "# Both routes retain the same release-pinned commit identities.\n"
     "# Never consume a truncated or error-page archive.\n"
     "download_archive() {\n"
-    "    local primary=\"$1\" alternate=\"$2\" destination=\"$3\" url\n"
+    "    local primary=\"$1\" alternate=\"$2\" destination=\"$3\" digest=\"$4\" url\n"
     "    for url in \"$primary\" \"$alternate\"; do\n"
     "        rm -f -- \"$destination\"\n"
-    "        if download_once \"$url\" \"$destination\" && tar -tzf \"$destination\" >/dev/null 2>&1; then\n"
+    "        if download_once \"$url\" \"$destination\" && \\\n"
+    "           printf '%s  %s\\n' \"$digest\" \"$destination\" | sha256sum -c - >/dev/null 2>&1 && \\\n"
+    "           tar -tzf \"$destination\" >/dev/null 2>&1; then\n"
     "            return 0\n"
     "        fi\n"
     "        printf 'Source archive unavailable or invalid; trying alternate pinned HTTPS route.\\n' >&2\n"
@@ -102,7 +106,7 @@ static const char installer_body_tail[] =
     "source_root=\"$work/source\"\n"
     "mkdir -p -- \"$source_root\"\n"
     "printf 'Downloading System Monitor %s source...\\n' \"$version\"\n"
-    "download_archive \"$source_url\" \"$source_fallback_url\" \"$work/system-monitor.tar.gz\" || {\n"
+    "download_archive \"$source_url\" \"$source_fallback_url\" \"$work/system-monitor.tar.gz\" \"$source_sha256\" || {\n"
     "    printf 'Unable to download the release source. Nothing was installed.\\n' >&2\n"
     "    exit 1\n"
     "}\n"
@@ -111,7 +115,7 @@ static const char installer_body_tail[] =
     "actual_version=$(tr -d '[:space:]' < \"$source_root/support/VERSION\")\n"
     "[[ \"$actual_version\" == \"$version\" ]] || { printf 'Release source version does not match the installer.\\n' >&2; exit 1; }\n"
     "printf 'Downloading the matching shared-library source...\\n'\n"
-    "download_archive \"$common_url\" \"$common_fallback_url\" \"$work/common.tar.gz\" || {\n"
+    "download_archive \"$common_url\" \"$common_fallback_url\" \"$work/common.tar.gz\" \"$common_sha256\" || {\n"
     "    printf 'Unable to download the shared-library source. Nothing was installed.\\n' >&2\n"
     "    exit 1\n"
     "}\n"
@@ -175,6 +179,15 @@ static void read_revision(const char *command, char *revision, size_t size)
             fail("Git returned an invalid source revision.");
 }
 
+static const char *required_digest(const char *name)
+{
+    const char *digest = getenv(name);
+    if (!digest || strlen(digest) != 64U ||
+        strspn(digest, "0123456789abcdef") != 64U)
+        fail("Release generation requires both lowercase SHA-256 archive digests.");
+    return digest;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && (strcmp(argv[1], "--help") == 0 ||
@@ -195,6 +208,9 @@ int main(int argc, char **argv)
     read_revision("git rev-parse --verify HEAD:src/infiltratr-common",
                   common_revision, sizeof(common_revision));
 
+    const char *source_digest = required_digest("LSM_SOURCE_ARCHIVE_SHA256");
+    const char *common_digest = required_digest("LSM_COMMON_ARCHIVE_SHA256");
+
     char default_output[LSM_INSTALLER_PATH_LEN];
     const int written = snprintf(default_output, sizeof(default_output),
         "system-monitor-%s-native-installer.run", version);
@@ -205,8 +221,9 @@ int main(int argc, char **argv)
     if (!output) fail("Unable to create the source-download installer.");
     const int header = fprintf(output,
         "#!/usr/bin/env bash\n# SPDX-License-Identifier: GPL-3.0-or-later\n"
-        "version='%s'\nsource_revision='%s'\ncommon_revision='%s'\n",
-        version, source_revision, common_revision);
+        "version='%s'\nsource_revision='%s'\ncommon_revision='%s'\n"
+        "source_sha256='%s'\ncommon_sha256='%s'\n",
+        version, source_revision, common_revision, source_digest, common_digest);
     const bool body_ok = header >= 0 &&
         fwrite(installer_body, 1U, sizeof(installer_body) - 1U, output) ==
         sizeof(installer_body) - 1U &&
