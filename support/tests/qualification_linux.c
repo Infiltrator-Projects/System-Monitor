@@ -12,6 +12,7 @@
 #include "disk_accounting.h"
 #include "filesystem_inventory.h"
 #include "memory_accounting.h"
+#include "smbios_memory.h"
 #include "history_persistence.h"
 #include "process_recorder.h"
 #include "sample_history.h"
@@ -153,6 +154,51 @@ static bool accounting_contract(void)
     REQUIRE(approximately(pressure.some_avg10, 0.0) && pressure.some_total_us == 123U);
     REQUIRE(!lsm_pressure_parse("some avg10=NaN avg60=2 avg300=4 total=123\n",
                                 &pressure));
+    return true;
+}
+
+static bool memory_inventory_contract(void)
+{
+    /* SMBIOS type 17, independently encoded little-endian records. The first
+     * describes an 8 GiB DDR4 DIMM at 2666 MT/s; the second is an empty slot. */
+    unsigned char table[128] = {0};
+    table[0] = 17U;
+    table[1] = 0x22U;
+    table[0x0d] = 0x20U;
+    table[0x0e] = 9U;
+    table[0x10] = 1U;
+    table[0x12] = 0x1aU;
+    table[0x15] = 0x80U;
+    table[0x16] = 0x0cU;
+    table[0x20] = 0x6aU;
+    table[0x21] = 0x0aU;
+    const char locator[] = "DIMM A1";
+    memcpy(table + 0x22U, locator, sizeof(locator));
+    const size_t second = 0x22U + sizeof(locator) + 1U;
+    table[second] = 17U;
+    table[second + 1U] = 0x22U;
+    const size_t end = second + 0x22U + 2U;
+    table[end] = 127U;
+    table[end + 1U] = 4U;
+    const size_t length = end + 6U;
+    char path[1024], error[256];
+    REQUIRE(path_for(path, sizeof(path), "smbios.bin"));
+    REQUIRE(g_file_set_contents(path, (const char *)table, (gssize)length, NULL));
+    LsmSmbiosMemoryInfo info;
+    REQUIRE(lsm_smbios_memory_read(path, &info, error, sizeof(error)));
+    REQUIRE(info.slots_total == 2U && info.slots_used == 1U);
+    REQUIRE(info.module_count == 1U && info.modules[0].size_bytes == UINT64_C(8589934592));
+    REQUIRE(info.modules[0].speed_mhz == 2666U);
+    REQUIRE(strcmp(info.modules[0].locator, locator) == 0);
+    REQUIRE(strcmp(info.modules[0].memory_type, "DDR4") == 0);
+    REQUIRE(strcmp(info.modules[0].form_factor, "DIMM") == 0);
+    /* Every truncated prefix must be rejected, not reported as a smaller
+     * valid inventory. The complete fixture above is the positive control. */
+    for (size_t prefix = 1U; prefix < length; prefix++) {
+        REQUIRE(g_file_set_contents(path, (const char *)table, (gssize)prefix, NULL));
+        REQUIRE(!lsm_smbios_memory_read(path, &info, error, sizeof(error)));
+        REQUIRE(info.module_count == 0U && info.slots_total == 0U);
+    }
     return true;
 }
 
@@ -585,7 +631,8 @@ int main(int argc, char **argv)
         {"real GTK page navigation and shutdown", gui_contract},
         {"history, snapshot and recording persistence", persistence_contract},
         {"XDG startup round trip and write containment", startup_contract},
-        {"thermal and GPU availability policy", capability_contract}
+        {"thermal and GPU availability policy", capability_contract},
+        {"SMBIOS exact memory inventory and every truncated prefix", memory_inventory_contract}
     };
     unsigned failures = 0U, executed = 0U;
     for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {

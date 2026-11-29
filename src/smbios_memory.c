@@ -232,6 +232,7 @@ bool lsm_smbios_memory_read(const char *path,
 
     size_t offset = 0;
     bool modules_complete = true;
+    bool table_complete = false;
     while (offset + 4 <= table_size) {
         const uint8_t type = table[offset];
         const uint8_t length = table[offset + 1];
@@ -294,12 +295,22 @@ bool lsm_smbios_memory_read(const char *path,
             }
         }
 
-        if (type == SMBIOS_TYPE_END) break;
+        if (type == SMBIOS_TYPE_END) {
+            table_complete = length == 4U;
+            break;
+        }
 
         offset = next + 2;
     }
 
     free(table);
+    if (!table_complete) {
+        memset(info, 0, sizeof(*info));
+        snprintf(info->form_factor, sizeof(info->form_factor), "N/A");
+        set_error(error, error_size,
+                  "SMBIOS table is truncated or has no valid end marker", NULL);
+        return false;
+    }
     if (!modules_complete) {
         memset(info, 0, sizeof(*info));
         snprintf(info->form_factor, sizeof(info->form_factor), "N/A");
