@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 
 #define REQUIRE(expression) do { \
     if (!(expression)) { \
@@ -113,10 +114,91 @@ static bool process_contract(void)
     } else {
         puts("NOT QUALIFIED: multi-group affinity requires a group-aware contract.");
     }
+    REQUIRE(!lsm_process_control(pid, instance, LSM_PROCESS_CONTROL_TERMINATE));
+    REQUIRE(GetLastError() == ERROR_NOT_SUPPORTED);
+    REQUIRE(WaitForSingleObject(child.hProcess, 0U) == WAIT_TIMEOUT);
     REQUIRE(!lsm_process_control(pid, instance + 1U, LSM_PROCESS_CONTROL_FORCE_TERMINATE));
     REQUIRE(WaitForSingleObject(child.hProcess, 0U) == WAIT_TIMEOUT);
     REQUIRE(lsm_process_control(pid, instance, LSM_PROCESS_CONTROL_FORCE_TERMINATE));
     REQUIRE(WaitForSingleObject(child.hProcess, 5000U) == WAIT_OBJECT_0);
+    return true;
+}
+
+static LRESULT CALLBACK disposable_window_proc(HWND window, UINT message,
+                                                WPARAM wparam, LPARAM lparam)
+{
+    if (message == WM_CLOSE) {
+        DestroyWindow(window);
+        return 0;
+    }
+    if (message == WM_DESTROY) {
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(window, message, wparam, lparam);
+}
+
+static int disposable_window_main(void)
+{
+    HINSTANCE instance = GetModuleHandleW(NULL);
+    WNDCLASSW wc = {0};
+    wc.hInstance = instance;
+    wc.lpfnWndProc = disposable_window_proc;
+    wc.lpszClassName = L"SystemMonitorQualificationWindow";
+    if (!RegisterClassW(&wc)) return EXIT_FAILURE;
+    wchar_t title[80];
+    (void)swprintf(title, sizeof(title) / sizeof(title[0]),
+                   L"Qualification PID %lu", (unsigned long)GetCurrentProcessId());
+    HWND window = CreateWindowExW(0U, wc.lpszClassName, title,
+        WS_OVERLAPPEDWINDOW, 0, 0, 240, 160, NULL, NULL, instance, NULL);
+    if (!window) return EXIT_FAILURE;
+    ShowWindow(window, SW_SHOWNOACTIVATE);
+    MSG message;
+    BOOL status;
+    while ((status = GetMessageW(&message, NULL, 0U, 0U)) > 0) {
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+    return status == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
+static bool graceful_close_contract(void)
+{
+    char executable[MAX_PATH], command[MAX_PATH + 50];
+    DWORD length = GetModuleFileNameA(NULL, executable, MAX_PATH);
+    REQUIRE(length > 0U && length < MAX_PATH);
+    const int written = snprintf(command, sizeof(command),
+        "\"%s\" --disposable-window", executable);
+    REQUIRE(written > 0 && (size_t)written < sizeof(command));
+    STARTUPINFOA startup = {0};
+    startup.cb = sizeof(startup);
+    REQUIRE(CreateProcessA(executable, command, NULL, NULL, FALSE,
+                           CREATE_NO_WINDOW, NULL, NULL, &startup, &child));
+    wchar_t title[80];
+    (void)swprintf(title, sizeof(title) / sizeof(title[0]),
+                   L"Qualification PID %lu", (unsigned long)child.dwProcessId);
+    HWND window = NULL;
+    const ULONGLONG deadline = GetTickCount64() + 10000ULL;
+    while (GetTickCount64() < deadline) {
+        window = FindWindowW(L"SystemMonitorQualificationWindow", title);
+        if (window && IsWindowVisible(window)) break;
+        Sleep(20U);
+    }
+    REQUIRE(window != NULL && IsWindowVisible(window));
+    DWORD owner = 0U;
+    REQUIRE(GetWindowThreadProcessId(window, &owner) != 0U);
+    REQUIRE(owner == child.dwProcessId);
+    FILETIME creation, exit_time, kernel, user;
+    REQUIRE(GetProcessTimes(child.hProcess, &creation, &exit_time, &kernel, &user));
+    const LsmProcessInstanceId identity =
+        ((uint64_t)creation.dwHighDateTime << 32U) | creation.dwLowDateTime;
+    REQUIRE(!lsm_process_control(owner, identity + 1U, LSM_PROCESS_CONTROL_TERMINATE));
+    REQUIRE(WaitForSingleObject(child.hProcess, 100U) == WAIT_TIMEOUT);
+    REQUIRE(lsm_process_control(owner, identity, LSM_PROCESS_CONTROL_TERMINATE));
+    REQUIRE(WaitForSingleObject(child.hProcess, 5000U) == WAIT_OBJECT_0);
+    DWORD exit_code = 1U;
+    REQUIRE(GetExitCodeProcess(child.hProcess, &exit_code));
+    REQUIRE(exit_code == 0U);
     return true;
 }
 
@@ -149,6 +231,8 @@ int main(int argc, char **argv)
         Sleep(30000U);
         return EXIT_SUCCESS;
     }
+    if (argc == 2 && strcmp(argv[1], "--disposable-window") == 0)
+        return disposable_window_main();
     if (argc != 1) return EXIT_FAILURE;
     const bool telemetry = telemetry_contract();
     printf("%s: native system telemetry\n", telemetry ? "PASS" : "FAIL");
@@ -163,9 +247,21 @@ int main(int argc, char **argv)
         CloseHandle(child.hProcess);
         CloseHandle(child.hThread);
     }
+    memset(&child, 0, sizeof(child));
+    const bool graceful = graceful_close_contract();
+    printf("%s: native graceful application close and no force fallback\n",
+           graceful ? "PASS" : "FAIL");
+    if (child.hProcess) {
+        if (WaitForSingleObject(child.hProcess, 0U) == WAIT_TIMEOUT) {
+            (void)TerminateProcess(child.hProcess, 1U);
+            (void)WaitForSingleObject(child.hProcess, 5000U);
+        }
+        CloseHandle(child.hProcess);
+        CloseHandle(child.hThread);
+    }
     const bool workers = worker_contract();
     printf("%s: repeated worker lifetime\n", workers ? "PASS" : "FAIL");
     puts("NOT QUALIFIED: Windows App History, Startup Apps, Users, Details, Services, File Systems.");
-    puts("NOT QUALIFIED: Windows reversible efficiency, suspend/resume, graceful termination and tree operations.");
-    return telemetry && processes && workers ? EXIT_SUCCESS : EXIT_FAILURE;
+    puts("NOT QUALIFIED: Windows reversible efficiency, suspend/resume and tree operations.");
+    return telemetry && processes && graceful && workers ? EXIT_SUCCESS : EXIT_FAILURE;
 }

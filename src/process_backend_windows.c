@@ -874,6 +874,49 @@ bool lsm_process_control_tree(LsmProcessId root_pid,
     return unsupported_process_operation();
 }
 
+typedef struct {
+    HANDLE process;
+    DWORD pid;
+    unsigned posted;
+    DWORD error;
+} LsmGracefulCloseRequest;
+
+/* Post only to windows owned by the verified, still-live process. A normal
+ * close request is asynchronous and may be declined by the application. */
+static BOOL CALLBACK request_window_close(HWND window, LPARAM argument)
+{
+    LsmGracefulCloseRequest *request = (LsmGracefulCloseRequest *)argument;
+    DWORD owner = 0U;
+    if (!GetWindowThreadProcessId(window, &owner) || owner != request->pid ||
+        !IsWindowVisible(window)) return TRUE;
+    if (WaitForSingleObject(request->process, 0U) != WAIT_TIMEOUT) {
+        request->error = ERROR_NOT_FOUND;
+        return FALSE;
+    }
+    if (!PostMessageW(window, WM_CLOSE, 0U, 0)) {
+        request->error = GetLastError();
+        return FALSE;
+    }
+    request->posted++;
+    return TRUE;
+}
+
+static bool graceful_close_process(HANDLE process, DWORD pid)
+{
+    LsmGracefulCloseRequest request = {.process = process, .pid = pid};
+    SetLastError(ERROR_SUCCESS);
+    if (!EnumWindows(request_window_close, (LPARAM)&request)) {
+        const DWORD error = request.error ? request.error : GetLastError();
+        SetLastError(error ? error : ERROR_GEN_FAILURE);
+        return false;
+    }
+    if (request.posted == 0U) {
+        SetLastError(ERROR_NOT_SUPPORTED);
+        return false;
+    }
+    return true;
+}
+
 bool lsm_process_control(LsmProcessId pid,
                          LsmProcessInstanceId instance_id,
                          LsmProcessControl action)
@@ -889,17 +932,21 @@ bool lsm_process_control(LsmProcessId pid,
             SetLastError(ERROR_INVALID_PARAMETER);
             return false;
     }
-    /* Win32 has no general SIGTERM equivalent. Only the explicitly forced
-     * operation uses TerminateProcess; never silently force a graceful one. */
-    if (action != LSM_PROCESS_CONTROL_FORCE_TERMINATE)
-        return unsupported_process_operation();
+    /* Win32 has no general SIGTERM equivalent. Request a normal GUI close
+     * when possible; a process without a visible top-level window is not
+     * force-terminated as a substitute. */
     if (pid == (LsmProcessId)GetCurrentProcessId()) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return false;
     }
-    HANDLE process = open_control_process(pid, instance_id, PROCESS_TERMINATE);
+    const DWORD access = action == LSM_PROCESS_CONTROL_FORCE_TERMINATE
+        ? PROCESS_TERMINATE : 0U;
+    HANDLE process = open_control_process(pid, instance_id, access);
     if (!process) return false;
-    return finish_control(process, TerminateProcess(process, 1U) != FALSE);
+    const bool okay = action == LSM_PROCESS_CONTROL_FORCE_TERMINATE
+        ? TerminateProcess(process, 1U) != FALSE
+        : graceful_close_process(process, (DWORD)pid);
+    return finish_control(process, okay);
 }
 
 void lsm_process_error_message(char *buffer, size_t size)

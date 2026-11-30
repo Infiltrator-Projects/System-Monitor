@@ -106,7 +106,7 @@ $warningArguments = @(
 $includeArguments = @('-Isrc', '-Isrc/infiltratr-common/include')
 $backendLibraries = @(
     '-lpsapi', '-ladvapi32', '-liphlpapi', '-lws2_32', '-lpdh', '-lpowrprof',
-    '-ldxgi', '-ldxguid', '-lsetupapi', '-luuid'
+    '-ldxgi', '-ldxguid', '-lsetupapi', '-luuid', '-luser32'
 )
 
 $guiArguments = @(
