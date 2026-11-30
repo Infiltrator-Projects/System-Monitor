@@ -168,6 +168,7 @@ bool lsm_mountinfo_visit_file_checked(const char *path,
          * record makes the inventory incomplete, not merely one row absent. */
         LsmMountInfoEntry entry = {0};
         if (length == 0 || line[length - 1] != '\n' ||
+            memchr(line, '\0', (size_t)length) != NULL ||
             !parse_mount_line(line, &entry)) {
             malformed = true;
             errno = EINVAL;

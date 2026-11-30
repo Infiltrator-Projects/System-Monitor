@@ -1,5 +1,5 @@
 CPU and per-core topology|OPEN
-Memory and SMBIOS accounting|OPEN
+Memory and SMBIOS accounting|QUALIFIED
 Physical storage and network workloads|OPEN
 Filesystem mount failure and recovery|OPEN
 GPU/NPU and hardware-provider faults|OPEN

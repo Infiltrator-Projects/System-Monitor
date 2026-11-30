@@ -566,6 +566,89 @@ static bool filesystem_contract(void)
     return true;
 }
 
+/* The oracle is independent of statvfs, and remains deterministic even when
+ * multiple collectors contend for the bounded production worker pools. */
+static int namespace_capacity_oracle(const char *path, struct statvfs *info)
+{
+    (void)path;
+    memset(info, 0, sizeof(*info));
+    info->f_bsize = 4096U;
+    info->f_frsize = 1024U;
+    info->f_blocks = 1000U;
+    info->f_bfree = 400U;
+    info->f_bavail = 300U;
+    return 0;
+}
+
+static gpointer namespace_collect(gpointer unused)
+{
+    (void)unused;
+    LsmFilesystemInfo *rows = NULL;
+    size_t count = 0U;
+    bool valid = lsm_filesystem_inventory_collect_with_reader(
+        &rows, &count, namespace_capacity_oracle) && count == 96U;
+    size_t available = 0U;
+    for (size_t i = 0U; valid && i < count; i++) {
+        char expected[1024];
+        const int written = snprintf(expected, sizeof(expected),
+            "%s/namespace-%03zu", fixture_root, i);
+        valid = written > 0 && (size_t)written < sizeof(expected) &&
+                strcmp(rows[i].target, expected) == 0;
+        if (valid && rows[i].capacity_available) {
+            available++;
+            valid = rows[i].total_bytes == 1024000U &&
+                rows[i].free_bytes == 409600U &&
+                rows[i].available_bytes == 307200U &&
+                rows[i].used_bytes == 614400U &&
+                rows[i].used_percent == 60U;
+        }
+    }
+    lsm_filesystem_inventory_free(rows);
+    if (!valid) return NULL;
+    /* Include a success marker even when contention leaves zero capacity
+     * observations. Membership and complete capacity have separate oracles. */
+    return GSIZE_TO_POINTER(available + 1U);
+}
+
+static bool filesystem_namespace_contract(void)
+{
+    char path[1024];
+    REQUIRE(path_for(path, sizeof(path), "self/mountinfo"));
+    GString *records = g_string_new(NULL);
+    REQUIRE(records != NULL);
+    for (size_t i = 0U; i < 96U; i++)
+        g_string_append_printf(records,
+            "%zu 1 8:%zu / %s/namespace-%03zu rw - ext4 /dev/fixture%zu rw\n",
+            i + 100U, i, fixture_root, i, i);
+    REQUIRE(g_file_set_contents(path, records->str, (gssize)records->len, NULL));
+    g_string_free(records, TRUE);
+    REQUIRE(setenv("LSM_PROCFS_ROOT", fixture_root, 1) == 0);
+    GThread *collectors[4];
+    for (size_t i = 0U; i < 4U; i++)
+        collectors[i] = g_thread_new("namespace-collector", namespace_collect, NULL);
+    bool concurrent_ok = true;
+    for (size_t i = 0U; i < 4U; i++)
+        if (!g_thread_join(collectors[i])) concurrent_ok = false;
+    REQUIRE(concurrent_ok);
+    bool complete = false;
+    for (unsigned retry = 0U; retry < 10U && !complete; retry++) {
+        complete = GPOINTER_TO_SIZE(namespace_collect(NULL)) == 97U;
+        if (!complete) settle(50U);
+    }
+    REQUIRE(complete);
+    /* A valid textual prefix followed by an embedded NUL and extra bytes
+     * must never be accepted as a complete kernel membership record. */
+    const char corrupt[] = "10 1 8:1 / /fixture rw - ext4 /dev/fixture rw\0ignored\n";
+    REQUIRE(g_file_set_contents(path, corrupt, (gssize)(sizeof(corrupt) - 1U), NULL));
+    LsmFilesystemInfo *rows = NULL;
+    size_t count = 1U;
+    REQUIRE(!lsm_filesystem_inventory_collect_with_reader(
+        &rows, &count, namespace_capacity_oracle));
+    REQUIRE(rows == NULL && count == 0U);
+    REQUIRE(unsetenv("LSM_PROCFS_ROOT") == 0);
+    return true;
+}
+
 static bool persistence_contract(void)
 {
     char history[1024], snapshot[1024], recording[1024];
@@ -809,11 +892,12 @@ int main(int argc, char **argv)
         {"CPU hotplug baselines, missing event counters and overflow", cpu_topology_contract},
         {"Memory detail refresh and exact overflow boundaries", memory_fields_contract},
         {"HID++ battery response and request wire contracts", peripheral_protocol_contract},
-        {"Accelerator units, provider failures and counter recovery", accelerator_contract}
+        {"Accelerator units, provider failures and counter recovery", accelerator_contract},
+        {"Concurrent large mount namespace and binary corruption rejection", filesystem_namespace_contract}
     };
     unsigned failures = 0U, executed = 0U;
     for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        if (workers_only && i != 3U && i != 4U) continue;
+        if (workers_only && i != 3U && i != 4U && i != 14U) continue;
         if (gui_only && i != 5U) continue;
         if (!workers_only && !gui_only && i == 5U) continue;
         const bool okay = cases[i].run();
