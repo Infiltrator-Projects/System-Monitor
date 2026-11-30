@@ -28,6 +28,7 @@
 #include "process_scanner.h"
 #include "startup_backend.h"
 #include "system_snapshot.h"
+#include "system_sources.h"
 
 #include <errno.h>
 #include <math.h>
@@ -525,6 +526,90 @@ static bool live_monitor_contract(void)
     REQUIRE(monitor->backend_state == NULL);
     free(monitor);
     return true;
+}
+
+
+/* Independent sysfs oracle: bracket the production counter snapshot so
+ * traffic concurrent with collection cannot turn a valid sample into a
+ * false equality failure. Neither oracle uses the production parser. */
+static bool native_interface_value(const char *name, const char *field,
+                                   uint64_t *value)
+{
+    char path[256];
+    const int length = snprintf(path, sizeof(path), "/sys/class/net/%s/%s",
+                                name, field);
+    if (length <= 0 || (size_t)length >= sizeof(path)) return false;
+    FILE *stream = fopen(path, "r");
+    if (!stream) return false;
+    unsigned long long parsed = 0ULL;
+    const int read = fscanf(stream, "%llu", &parsed);
+    const int closed = fclose(stream);
+    if (read != 1 || closed != 0) return false;
+    *value = (uint64_t)parsed;
+    return true;
+}
+
+static bool native_network_counter_oracle(LsmSystemSources *sources)
+{
+    LsmNetworkRecord inventory[LSM_MAX_NETS] = {0};
+    LsmNetworkCounterRecord counters[LSM_MAX_NETS] = {0};
+    uint64_t rx_before[LSM_MAX_NETS] = {0}, tx_before[LSM_MAX_NETS] = {0};
+    uint64_t index_before[LSM_MAX_NETS] = {0};
+    size_t inventory_count = 0U, counter_count = 0U;
+    REQUIRE(lsm_sources_list_networks_checked(sources, inventory, LSM_MAX_NETS,
+                                             &inventory_count));
+    REQUIRE(inventory_count > 0U && inventory_count <= LSM_MAX_NETS);
+    for (size_t i = 0U; i < inventory_count; ++i) {
+        const char *name = inventory[i].name;
+        uint64_t type = 0U;
+        REQUIRE(name[0] && inventory[i].instance_identity[0]);
+        REQUIRE(native_interface_value(name, "type", &type));
+        /* Linux ARPHRD_LOOPBACK; the product intentionally omits loopback. */
+        REQUIRE(type != 772U);
+        REQUIRE(native_interface_value(name, "ifindex", &index_before[i]));
+        REQUIRE(index_before[i] > 0U);
+        REQUIRE(native_interface_value(name, "statistics/rx_bytes", &rx_before[i]));
+        REQUIRE(native_interface_value(name, "statistics/tx_bytes", &tx_before[i]));
+        for (size_t j = 0U; j < i; ++j) {
+            REQUIRE(strcmp(name, inventory[j].name) != 0);
+            REQUIRE(index_before[i] != index_before[j]);
+            REQUIRE(strcmp(inventory[i].instance_identity,
+                           inventory[j].instance_identity) != 0);
+        }
+    }
+    REQUIRE(lsm_sources_read_network_counters_checked(sources, counters,
+                                                     LSM_MAX_NETS, &counter_count));
+    REQUIRE(counter_count == inventory_count);
+    for (size_t i = 0U; i < inventory_count; ++i) {
+        const char *name = inventory[i].name;
+        uint64_t rx_after = 0U, tx_after = 0U, index_after = 0U;
+        REQUIRE(native_interface_value(name, "statistics/rx_bytes", &rx_after));
+        REQUIRE(native_interface_value(name, "statistics/tx_bytes", &tx_after));
+        REQUIRE(native_interface_value(name, "ifindex", &index_after));
+        REQUIRE(index_after == index_before[i]);
+        size_t matches = 0U;
+        for (size_t j = 0U; j < counter_count; ++j) {
+            if (strcmp(name, counters[j].name) != 0) continue;
+            ++matches;
+            REQUIRE(strcmp(inventory[i].instance_identity,
+                           counters[j].instance_identity) == 0);
+            REQUIRE(rx_before[i] <= counters[j].rx_bytes &&
+                    counters[j].rx_bytes <= rx_after);
+            REQUIRE(tx_before[i] <= counters[j].tx_bytes &&
+                    counters[j].tx_bytes <= tx_after);
+        }
+        REQUIRE(matches == 1U);
+    }
+    return true;
+}
+
+static bool native_network_counter_contract(void)
+{
+    LsmSystemSources *sources = NULL;
+    REQUIRE(lsm_sources_init(&sources));
+    const bool okay = native_network_counter_oracle(sources);
+    lsm_sources_destroy(sources);
+    return okay;
 }
 
 static bool capture_child(LsmProcessInfo *out)
@@ -1227,7 +1312,8 @@ int main(int argc, char **argv)
         {"Native pinned CPU workload and independent scheduler counter oracle", native_cpu_workload_contract},
         {"XDG application catalogue precedence, aliases and masking", application_catalog_contract},
         {"XDG startup desktop visibility, TryExec and precedence", startup_policy_contract},
-        {"Recording import corruption and history atomic failure preservation", persistence_failure_contract}
+        {"Recording import corruption and history atomic failure preservation", persistence_failure_contract},
+        {"Native network identity and bracketed sysfs byte-counter oracle", native_network_counter_contract}
     };
     unsigned failures = 0U, executed = 0U;
     for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
