@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include <tlhelp32.h>
 
 #define REQUIRE(expression) do { \
     if (!(expression)) { \
@@ -224,6 +225,104 @@ static bool graceful_close_contract(void)
     return true;
 }
 
+static HANDLE tree_job;
+static PROCESS_INFORMATION tree_root;
+static HANDLE tree_leaf;
+
+static DWORD find_native_child(DWORD parent)
+{
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0U);
+    if (snapshot == INVALID_HANDLE_VALUE) return 0U;
+    PROCESSENTRY32W entry = {0};
+    entry.dwSize = (DWORD)sizeof(entry);
+    DWORD found = 0U;
+    for (BOOL have = Process32FirstW(snapshot, &entry); have;
+         have = Process32NextW(snapshot, &entry)) {
+        if (entry.th32ParentProcessID == parent) {
+            found = entry.th32ProcessID;
+            break;
+        }
+    }
+    CloseHandle(snapshot);
+    return found;
+}
+
+static bool tree_contract(void)
+{
+    /* A kill-on-close job guarantees cleanup even on an assertion failure. */
+    tree_job = CreateJobObjectW(NULL, NULL);
+    REQUIRE(tree_job != NULL);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {0};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    REQUIRE(SetInformationJobObject(tree_job, JobObjectExtendedLimitInformation,
+                                    &limits, sizeof(limits)));
+    char executable[MAX_PATH], command[MAX_PATH + 50];
+    DWORD length = GetModuleFileNameA(NULL, executable, MAX_PATH);
+    REQUIRE(length > 0U && length < MAX_PATH);
+    const int written = snprintf(command, sizeof(command),
+        "\"%s\" --disposable-tree", executable);
+    REQUIRE(written > 0 && (size_t)written < sizeof(command));
+    STARTUPINFOA startup = {0};
+    startup.cb = sizeof(startup);
+    REQUIRE(CreateProcessA(executable, command, NULL, NULL, FALSE,
+                           CREATE_SUSPENDED | CREATE_NO_WINDOW,
+                           NULL, NULL, &startup, &tree_root));
+    REQUIRE(AssignProcessToJobObject(tree_job, tree_root.hProcess));
+    REQUIRE(ResumeThread(tree_root.hThread) == 1U);
+    DWORD leaf_pid = 0U;
+    const ULONGLONG deadline = GetTickCount64() + 10000ULL;
+    while (!leaf_pid && GetTickCount64() < deadline) {
+        leaf_pid = find_native_child(tree_root.dwProcessId);
+        if (!leaf_pid) Sleep(20U);
+    }
+    REQUIRE(leaf_pid != 0U);
+    tree_leaf = OpenProcess(SYNCHRONIZE, FALSE, leaf_pid);
+    REQUIRE(tree_leaf != NULL);
+    FILETIME creation, exit_time, kernel, user;
+    REQUIRE(GetProcessTimes(tree_root.hProcess, &creation, &exit_time, &kernel, &user));
+    const LsmProcessInstanceId identity =
+        ((uint64_t)creation.dwHighDateTime << 32U) | creation.dwLowDateTime;
+    REQUIRE(!lsm_process_control_tree(tree_root.dwProcessId, identity + 1U,
+                                      LSM_PROCESS_CONTROL_FORCE_TERMINATE));
+    REQUIRE(WaitForSingleObject(tree_root.hProcess, 0U) == WAIT_TIMEOUT);
+    REQUIRE(WaitForSingleObject(tree_leaf, 0U) == WAIT_TIMEOUT);
+    REQUIRE(lsm_process_control_tree(tree_root.dwProcessId, identity,
+                                     LSM_PROCESS_CONTROL_SUSPEND));
+    DWORD prior = SuspendThread(tree_root.hThread);
+    REQUIRE(prior == 1U);
+    REQUIRE(ResumeThread(tree_root.hThread) == 2U);
+    REQUIRE(lsm_process_control_tree(tree_root.dwProcessId, identity,
+                                     LSM_PROCESS_CONTROL_RESUME));
+    prior = SuspendThread(tree_root.hThread);
+    REQUIRE(prior == 0U);
+    REQUIRE(ResumeThread(tree_root.hThread) == 1U);
+    REQUIRE(lsm_process_control_tree(tree_root.dwProcessId, identity,
+                                     LSM_PROCESS_CONTROL_FORCE_TERMINATE));
+    REQUIRE(WaitForSingleObject(tree_root.hProcess, 5000U) == WAIT_OBJECT_0);
+    REQUIRE(WaitForSingleObject(tree_leaf, 5000U) == WAIT_OBJECT_0);
+    return true;
+}
+
+static int disposable_tree_main(void)
+{
+    char executable[MAX_PATH], command[MAX_PATH + 50];
+    DWORD length = GetModuleFileNameA(NULL, executable, MAX_PATH);
+    if (length == 0U || length >= MAX_PATH) return EXIT_FAILURE;
+    const int written = snprintf(command, sizeof(command),
+        "\"%s\" --disposable-child", executable);
+    if (written <= 0 || (size_t)written >= sizeof(command)) return EXIT_FAILURE;
+    STARTUPINFOA startup = {0};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION leaf = {0};
+    if (!CreateProcessA(executable, command, NULL, NULL, FALSE,
+                        CREATE_NO_WINDOW, NULL, NULL, &startup, &leaf))
+        return EXIT_FAILURE;
+    CloseHandle(leaf.hThread);
+    (void)WaitForSingleObject(leaf.hProcess, 30000U);
+    CloseHandle(leaf.hProcess);
+    return EXIT_SUCCESS;
+}
+
 static bool worker_contract(void)
 {
     LsmWindowsProcessRuntime *runtime = calloc(1U, sizeof(*runtime));
@@ -255,6 +354,8 @@ int main(int argc, char **argv)
     }
     if (argc == 2 && strcmp(argv[1], "--disposable-window") == 0)
         return disposable_window_main();
+    if (argc == 2 && strcmp(argv[1], "--disposable-tree") == 0)
+        return disposable_tree_main();
     if (argc != 1) return EXIT_FAILURE;
     const bool telemetry = telemetry_contract();
     printf("%s: native system telemetry\n", telemetry ? "PASS" : "FAIL");
@@ -281,9 +382,22 @@ int main(int argc, char **argv)
         CloseHandle(child.hProcess);
         CloseHandle(child.hThread);
     }
+    const bool tree = tree_contract();
+    printf("%s: native process tree identity and descendant control\n",
+           tree ? "PASS" : "FAIL");
+    if (tree_job) CloseHandle(tree_job);
+    if (tree_root.hProcess) {
+        if (WaitForSingleObject(tree_root.hProcess, 0U) == WAIT_TIMEOUT) {
+            (void)TerminateProcess(tree_root.hProcess, 1U);
+            (void)WaitForSingleObject(tree_root.hProcess, 5000U);
+        }
+        CloseHandle(tree_root.hProcess);
+        CloseHandle(tree_root.hThread);
+    }
+    if (tree_leaf) CloseHandle(tree_leaf);
     const bool workers = worker_contract();
     printf("%s: repeated worker lifetime\n", workers ? "PASS" : "FAIL");
     puts("NOT QUALIFIED: Windows App History, Startup Apps, Users, Details, Services, File Systems.");
-    puts("NOT QUALIFIED: Windows reversible efficiency and tree operations.");
-    return telemetry && processes && graceful && workers ? EXIT_SUCCESS : EXIT_FAILURE;
+    puts("NOT QUALIFIED: Windows reversible efficiency and full tree edge cases.");
+    return telemetry && processes && graceful && tree && workers ? EXIT_SUCCESS : EXIT_FAILURE;
 }

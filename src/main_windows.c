@@ -2891,6 +2891,11 @@ static void windows_process_menu(LsmWindowsUiState *state, int row, POINT point)
     AppendMenuW(menu, MF_STRING, 203U, L"Resume process");
     AppendMenuW(menu, MF_STRING, 201U, L"Request application close");
     AppendMenuW(menu, MF_STRING, 200U, L"Force end process...");
+    AppendMenuW(menu, MF_SEPARATOR, 0U, NULL);
+    AppendMenuW(menu, MF_STRING, 212U, L"Suspend process tree");
+    AppendMenuW(menu, MF_STRING, 213U, L"Resume process tree");
+    AppendMenuW(menu, MF_STRING, 211U, L"Request application tree close");
+    AppendMenuW(menu, MF_STRING, 210U, L"Force end process tree...");
     const UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
         point.x, point.y, 0, state->window, NULL);
     DestroyMenu(menu);
@@ -2904,16 +2909,22 @@ static void windows_process_menu(LsmWindowsUiState *state, int row, POINT point)
             command == 202U ? LSM_PROCESS_CONTROL_SUSPEND : LSM_PROCESS_CONTROL_RESUME);
     } else if (command == 201U) {
         okay = lsm_process_control(pid, instance_id, LSM_PROCESS_CONTROL_TERMINATE);
-    } else if (command == 200U) {
+    } else if (command == 212U || command == 213U) {
+        okay = lsm_process_control_tree(pid, instance_id,
+            command == 212U ? LSM_PROCESS_CONTROL_SUSPEND : LSM_PROCESS_CONTROL_RESUME);
+    } else if (command == 211U) {
+        okay = lsm_process_control_tree(pid, instance_id, LSM_PROCESS_CONTROL_TERMINATE);
+    } else if (command == 200U || command == 210U) {
         wchar_t prompt[160];
         (void)swprintf(prompt, sizeof(prompt) / sizeof(prompt[0]),
-            L"Force end PID %llu? Unsaved work may be lost.",
-            (unsigned long long)pid);
+            L"Force end PID %llu%ls? Unsaved work may be lost.",
+            (unsigned long long)pid, command == 210U ? L" and descendants" : L"");
         if (MessageBoxW(state->window, prompt, L"System Monitor",
                         MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
             return;
-        okay = lsm_process_control(pid, instance_id,
-                                   LSM_PROCESS_CONTROL_FORCE_TERMINATE);
+        okay = command == 210U
+            ? lsm_process_control_tree(pid, instance_id, LSM_PROCESS_CONTROL_FORCE_TERMINATE)
+            : lsm_process_control(pid, instance_id, LSM_PROCESS_CONTROL_FORCE_TERMINATE);
     } else {
         return;
     }

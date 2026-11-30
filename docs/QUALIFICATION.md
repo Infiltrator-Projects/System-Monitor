@@ -16,7 +16,7 @@ No check is considered passed merely because it was implemented or compiled.
 | Filesystems | Independent capacity, blocked reader, deduplication, recovery, malformed membership | Large namespace and concurrent collector stress |
 | GPU / NPU | Explicit zero vs unavailable and thermal boundary | NVML, Intel, AMD, accelerator driver fixtures; physical hardware |
 | Battery and peripherals | Native inventory bounds | Power-supply, BlueZ, HID++ protocol and device removal fixtures |
-| Process identity/control | Linux and Windows disposable child, stale identity, priority and affinity, forced end | Linux tree control and CPU/I/O policy restoration, Windows tree and reversible efficiency; graceful-close and no-force-fallback passed in 1.0.262; native suspend/resume and stale-identity contract pending execution |
+| Process identity/control | Linux and Windows disposable child, stale identity, priority and affinity, forced end | Linux tree control and CPU/I/O policy restoration, Windows reversible efficiency, tree races and graceful tree edge cases; native graceful close and suspend/resume passed in 1.0.263; snapshot-based native tree suspend/resume/end with real descendants pending execution |
 | Process worker | Burst requests, repeated lifecycle, sanitizer and race execution | Deterministic failure injection and abandoned-worker ownership |
 | History, recording and exports | Real persistence generation order, ring wrap and gap, recorded metrics, stale export selection, snapshots | Full schema/escaping, interrupted writes, collision/permission and reload tests |
 | Startup | Isolated system/user overrides, enable/disable, path containment | Desktop visibility/TryExec, invalid precedence, app catalogue |

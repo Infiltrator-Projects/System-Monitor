@@ -864,16 +864,6 @@ bool lsm_process_affinity_set(LsmProcessId pid,
         SetProcessAffinityMask(process, requested) != FALSE);
 }
 
-bool lsm_process_control_tree(LsmProcessId root_pid,
-                              LsmProcessInstanceId root_instance_id,
-                              LsmProcessControl action)
-{
-    (void)root_pid;
-    (void)root_instance_id;
-    (void)action;
-    return unsupported_process_operation();
-}
-
 typedef struct {
     HANDLE process;
     DWORD pid;
@@ -948,41 +938,170 @@ static bool native_suspend_resume(HANDLE process, bool suspend)
     return true;
 }
 
+static bool control_access(LsmProcessControl action, DWORD *access)
+{
+    switch (action) {
+        case LSM_PROCESS_CONTROL_TERMINATE: *access = 0U; return true;
+        case LSM_PROCESS_CONTROL_FORCE_TERMINATE: *access = PROCESS_TERMINATE; return true;
+        case LSM_PROCESS_CONTROL_SUSPEND:
+        case LSM_PROCESS_CONTROL_RESUME: *access = PROCESS_SUSPEND_RESUME; return true;
+        default: SetLastError(ERROR_INVALID_PARAMETER); return false;
+    }
+}
+
+static bool control_open_process(HANDLE process, DWORD pid, LsmProcessControl action)
+{
+    switch (action) {
+        case LSM_PROCESS_CONTROL_TERMINATE:
+            return graceful_close_process(process, pid);
+        case LSM_PROCESS_CONTROL_FORCE_TERMINATE:
+            return TerminateProcess(process, 1U) != FALSE;
+        case LSM_PROCESS_CONTROL_SUSPEND:
+        case LSM_PROCESS_CONTROL_RESUME:
+            return native_suspend_resume(process, action == LSM_PROCESS_CONTROL_SUSPEND);
+        default: SetLastError(ERROR_INVALID_PARAMETER); return false;
+    }
+}
+
+typedef struct {
+    DWORD pid;
+    DWORD parent;
+    HANDLE process;
+    LsmProcessInstanceId identity;
+    size_t depth;
+    bool excluded;
+} LsmWindowsTreeMember;
+
+static int compare_tree_depth(const void *left, const void *right)
+{
+    const LsmWindowsTreeMember *a = left, *b = right;
+    return a->depth < b->depth ? 1 : a->depth > b->depth ? -1 : 0;
+}
+
+/* Capture membership before taking any action. Hold the verified native
+ * process objects throughout execution so a numeric PID cannot be recycled
+ * between discovery and control. A child predating its alleged parent is
+ * not that parent's descendant: Tool Help retains historical parent PIDs.
+ * If access or identity cannot be established, fail before modifying any
+ * target. Like a POSIX process-tree snapshot, this is not a job-object
+ * containment guarantee against processes spawned after the snapshot. */
+bool lsm_process_control_tree(LsmProcessId root_pid,
+                              LsmProcessInstanceId root_instance_id,
+                              LsmProcessControl action)
+{
+    DWORD access = 0U, native = 0U;
+    if (!control_access(action, &access) || !native_pid(root_pid, &native))
+        return false;
+    if (native == GetCurrentProcessId()) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    HANDLE root = open_control_process(root_pid, root_instance_id, access);
+    if (!root) return false;
+    FILETIME before;
+    GetSystemTimeAsFileTime(&before);
+    const uint64_t cutoff = filetime_value(before);
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0U);
+    if (snapshot == INVALID_HANDLE_VALUE) return finish_control(root, false);
+    LsmWindowsTreeMember *items = NULL;
+    size_t count = 0U, capacity = 0U;
+    DWORD error = ERROR_SUCCESS;
+    PROCESSENTRY32W entry = {0};
+    entry.dwSize = (DWORD)sizeof(entry);
+    BOOL have = Process32FirstW(snapshot, &entry);
+    while (have) {
+        if (!infiltratr_array_reserve((void **)&items, &capacity,
+                                      sizeof(*items), count + 1U, 256U)) {
+            error = ERROR_NOT_ENOUGH_MEMORY;
+            break;
+        }
+        items[count++] = (LsmWindowsTreeMember){
+            .pid = entry.th32ProcessID, .parent = entry.th32ParentProcessID};
+        have = Process32NextW(snapshot, &entry);
+    }
+    if (error == ERROR_SUCCESS && GetLastError() != ERROR_NO_MORE_FILES)
+        error = GetLastError() ? GetLastError() : ERROR_GEN_FAILURE;
+    CloseHandle(snapshot);
+
+    size_t root_index = count;
+    for (size_t i = 0U; i < count; i++)
+        if (items[i].pid == native) { root_index = i; break; }
+    if (error == ERROR_SUCCESS && root_index == count) error = ERROR_NOT_FOUND;
+    if (error == ERROR_SUCCESS) {
+        items[root_index].process = root;
+        items[root_index].identity = root_instance_id;
+        items[root_index].depth = 1U;
+        root = NULL; /* Ownership transferred into the captured tree. */
+    }
+    bool progress = true;
+    while (error == ERROR_SUCCESS && progress) {
+        progress = false;
+        for (size_t i = 0U; i < count && error == ERROR_SUCCESS; i++) {
+            LsmWindowsTreeMember *item = &items[i];
+            if (item->depth || item->excluded || item->pid == 0U) continue;
+            for (size_t j = 0U; j < count; j++) {
+                const LsmWindowsTreeMember *parent = &items[j];
+                if (!parent->depth || item->parent != parent->pid) continue;
+                if (item->pid == GetCurrentProcessId()) {
+                    error = ERROR_INVALID_PARAMETER;
+                    break;
+                }
+                HANDLE process = OpenProcess(access | PROCESS_QUERY_LIMITED_INFORMATION |
+                                             SYNCHRONIZE, FALSE, item->pid);
+                if (!process) { error = GetLastError(); break; }
+                LsmProcessInstanceId identity = 0U;
+                (void)process_cpu_time_100ns(process, &identity, NULL);
+                if (identity == 0U || identity > cutoff ||
+                    WaitForSingleObject(process, 0U) != WAIT_TIMEOUT) {
+                    CloseHandle(process);
+                    error = ERROR_RETRY;
+                    break;
+                }
+                if (identity < parent->identity) {
+                    CloseHandle(process);
+                    item->excluded = true;
+                    break;
+                }
+                item->process = process;
+                item->identity = identity;
+                item->depth = parent->depth + 1U;
+                progress = true;
+                break;
+            }
+        }
+    }
+    if (error == ERROR_SUCCESS) {
+        qsort(items, count, sizeof(*items), compare_tree_depth);
+        for (size_t i = 0U; i < count && items[i].depth; i++) {
+            if (WaitForSingleObject(items[i].process, 0U) != WAIT_TIMEOUT) continue;
+            if (!control_open_process(items[i].process, items[i].pid, action) &&
+                error == ERROR_SUCCESS) {
+                error = GetLastError();
+                if (!error) error = ERROR_GEN_FAILURE;
+            }
+        }
+    }
+    for (size_t i = 0U; i < count; i++)
+        if (items[i].process) CloseHandle(items[i].process);
+    free(items);
+    if (root) CloseHandle(root);
+    SetLastError(error);
+    return error == ERROR_SUCCESS;
+}
+
 bool lsm_process_control(LsmProcessId pid,
                          LsmProcessInstanceId instance_id,
                          LsmProcessControl action)
 {
-    switch (action) {
-        case LSM_PROCESS_CONTROL_TERMINATE:
-        case LSM_PROCESS_CONTROL_FORCE_TERMINATE:
-        case LSM_PROCESS_CONTROL_SUSPEND:
-        case LSM_PROCESS_CONTROL_RESUME:
-            break;
-        default:
-            SetLastError(ERROR_INVALID_PARAMETER);
-            return false;
-    }
-    /* Win32 has no general SIGTERM equivalent. Request a normal GUI close
-     * when possible; a process without a visible top-level window is not
-     * force-terminated as a substitute. */
+    DWORD access = 0U;
+    if (!control_access(action, &access)) return false;
     if (pid == (LsmProcessId)GetCurrentProcessId()) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return false;
     }
-    const bool suspend_resume = action == LSM_PROCESS_CONTROL_SUSPEND ||
-                                action == LSM_PROCESS_CONTROL_RESUME;
-    const DWORD access = suspend_resume ? PROCESS_SUSPEND_RESUME :
-        (action == LSM_PROCESS_CONTROL_FORCE_TERMINATE ? PROCESS_TERMINATE : 0U);
     HANDLE process = open_control_process(pid, instance_id, access);
     if (!process) return false;
-    bool okay = false;
-    if (suspend_resume)
-        okay = native_suspend_resume(process, action == LSM_PROCESS_CONTROL_SUSPEND);
-    else if (action == LSM_PROCESS_CONTROL_FORCE_TERMINATE)
-        okay = TerminateProcess(process, 1U) != FALSE;
-    else
-        okay = graceful_close_process(process, (DWORD)pid);
-    return finish_control(process, okay);
+    return finish_control(process, control_open_process(process, (DWORD)pid, action));
 }
 
 void lsm_process_error_message(char *buffer, size_t size)
