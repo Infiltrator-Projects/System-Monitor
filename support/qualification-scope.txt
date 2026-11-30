@@ -1,7 +1,7 @@
 CPU and per-core topology|OPEN
 Memory and SMBIOS accounting|QUALIFIED
 Physical storage and network workloads|OPEN
-Filesystem mount failure and recovery|OPEN
+Filesystem mount failure and recovery|QUALIFIED
 GPU/NPU and hardware-provider faults|OPEN
 Battery and Bluetooth/peripheral telemetry|OPEN
 Process identity and full native controls|OPEN

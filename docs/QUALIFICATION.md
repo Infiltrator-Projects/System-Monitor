@@ -8,18 +8,18 @@ No check is considered passed merely because it was implemented or compiled.
 
 | Contract | New qualification coverage | Outstanding independent evidence |
 | --- | --- | --- |
-| CPU accounting | Baseline, known arithmetic, idle, counter rollback, malformed record | Per-core disappearance/reappearance, overflow and missing event fixtures passed in 1.0.264; native workload comparison outstanding |
+| CPU accounting | Baseline, known arithmetic, idle, counter rollback, malformed record | Per-core disappearance/reappearance, overflow and missing event fixtures passed in 1.0.264; native pinned workload and independent scheduler-counter comparison added; execution pending |
 | Memory | Exact kernel total, fixture availability, native consistency | QUALIFIED: 1.0.267 Verify run 46343600145, job 141600683537, passed native memory consistency, exact detail fields, refresh/missing values, overflow rejection, exact SMBIOS inventory and every truncated prefix; repeated under ASan/UBSan. These tests remain mandatory. |
 | Storage | Sector conversion, latency, activity, counter rollback | Physical topology changes, device identity and real I/O load |
 | Network | Native inventory bounds | Independent interface counters, loopback workload, link transitions |
 | Pressure | True zero, missing full metric, invalid numeric input | Native pressure/load correlation, malformed permutations |
-| Filesystems | Independent capacity, blocked reader, deduplication, recovery, malformed membership | New 96-mount four-collector stress, recovery and binary corruption rejection pending execution |
+| Filesystems | Independent capacity, blocked reader, deduplication, recovery, malformed membership | QUALIFIED: 1.0.268 Verify run 46345620010, source job 141607099404 and Linux job 141607969579, passed native local capacity, blocked-provider deadline, deduplication and recovery, malformed membership, 96-mount four-collector stress and binary corruption rejection, including ASan/UBSan and ThreadSanitizer. These tests remain mandatory. |
 | GPU / NPU | Explicit zero vs unavailable and thermal boundary | Generic accelerator and IVPU fixtures passed in 1.0.267, including ASan/UBSan; NVML, Intel and AMD GPU providers and physical hardware outstanding |
 | Battery and peripherals | Native inventory bounds | HID++ wire-format fixtures passed in 1.0.267, including ASan/UBSan; power-supply, BlueZ and device removal outstanding |
 | Process identity/control | Linux and Windows disposable child, stale identity, priority and affinity, forced end | Linux tree control and CPU/I/O policy restoration, Windows reversible efficiency, tree races and graceful tree edge cases; native graceful close and suspend/resume passed in 1.0.263; snapshot-based native tree suspend/resume/end with real descendants passed in 1.0.264 but regressed intermittently in 1.0.266; precise-clock discovery and bounded pre-action retries plus independent descendant thread verification passed in 1.0.267, Windows job 141601601868 |
 | Process worker | Burst requests, repeated lifecycle, sanitizer and race execution | Deterministic failure injection and abandoned-worker ownership |
 | History, recording and exports | Real persistence generation order, ring wrap and gap, recorded metrics, stale export selection, snapshots | Full schema/escaping, interrupted writes, collision/permission and reload tests |
-| Startup | Isolated system/user overrides, enable/disable, path containment | Desktop visibility/TryExec, invalid precedence, app catalogue |
+| Startup | Isolated system/user overrides, enable/disable, path containment | Desktop visibility/TryExec and startup precedence outstanding; independent application catalogue precedence, aliases and masking added, execution pending |
 | Services and users | GTK pages constructed | Isolated D-Bus action/reply fixtures, permissions, session lifetime |
 | UI | Real GTK all-nine-page navigation and small-display layout | Theme/font/graph/search/sort/dialog tests; Windows all-page parity |
 | Time and calendars | No new independent tests yet | Civil offsets, duration, canonical independent resource integration |

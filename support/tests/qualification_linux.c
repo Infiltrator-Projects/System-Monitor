@@ -7,6 +7,7 @@
  * @license GPL-3.0-or-later
  */
 #include "app.h"
+#include "application_catalog.h"
 #include "app_presentation_context.h"
 #include "cpu_accounting.h"
 #include "disk_accounting.h"
@@ -30,6 +31,7 @@
 
 #include <errno.h>
 #include <math.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -327,6 +329,117 @@ static bool cpu_topology_contract(void)
     REQUIRE(!lsm_cpu_accounting_parse("cpu 18446744073709551615 1 0 1\n", &sample));
     REQUIRE(!lsm_cpu_accounting_parse("cpu 1 0 1 4 malformed\n", &sample));
     REQUIRE(!lsm_cpu_accounting_parse("cpu 1 0 1 4\ncpu 2 0 2 8\n", &sample));
+    return true;
+}
+
+/* Independent /proc/stat oracle: take the eight Linux scheduler fields
+ * directly from one native snapshot, without the production parser. */
+static bool native_cpu_oracle(const char *text, const char *label,
+                              uint64_t *total, uint64_t *idle)
+{
+    const size_t label_size = strlen(label);
+    for (const char *line = text; line && *line;) {
+        if (strncmp(line, label, label_size) == 0 &&
+            line[label_size] == ' ') {
+            unsigned long long fields[8] = {0};
+            if (sscanf(line + label_size,
+                "%llu %llu %llu %llu %llu %llu %llu %llu",
+                &fields[0], &fields[1], &fields[2], &fields[3],
+                &fields[4], &fields[5], &fields[6], &fields[7]) != 8)
+                return false;
+            *total = 0U;
+            for (size_t i = 0U; i < 8U; i++) {
+                if (UINT64_MAX - *total < fields[i]) return false;
+                *total += (uint64_t)fields[i];
+            }
+            *idle = (uint64_t)fields[3] + (uint64_t)fields[4];
+            return true;
+        }
+        const char *next = strchr(line, '\n');
+        line = next ? next + 1U : NULL;
+    }
+    return false;
+}
+
+static double thread_cpu_seconds(void)
+{
+    struct timespec now;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now) != 0) return NAN;
+    return (double)now.tv_sec + (double)now.tv_nsec / 1e9;
+}
+
+static bool native_cpu_workload_contract(void)
+{
+    cpu_set_t original, pinned;
+    REQUIRE(sched_getaffinity(0, sizeof(original), &original) == 0);
+    size_t selected = 0U;
+    while (selected < (size_t)CPU_SETSIZE && selected < LSM_MAX_CPUS &&
+           !CPU_ISSET(selected, &original))
+        selected++;
+    REQUIRE(selected < (size_t)CPU_SETSIZE && selected < LSM_MAX_CPUS);
+    CPU_ZERO(&pinned);
+    CPU_SET(selected, &pinned);
+
+    char *before = NULL, *after = NULL;
+    REQUIRE(g_file_get_contents("/proc/stat", &before, NULL, NULL));
+    if (sched_setaffinity(0, sizeof(pinned), &pinned) != 0) {
+        g_free(before);
+        return false;
+    }
+    const double start_cpu = thread_cpu_seconds();
+    const double start_wall = monotonic_seconds();
+    double consumed = 0.0;
+    double elapsed = 0.0;
+    /* Measure actual scheduled CPU time, not the assumed wall-clock load.
+     * The wall deadline bounds the test even on a heavily shared runner. */
+    do {
+        consumed = thread_cpu_seconds() - start_cpu;
+        elapsed = monotonic_seconds() - start_wall;
+    } while (isfinite(consumed) && isfinite(elapsed) &&
+             consumed < 0.30 && elapsed < 5.0);
+    const bool restored = sched_setaffinity(0, sizeof(original), &original) == 0;
+    const bool read_after = g_file_get_contents("/proc/stat", &after, NULL, NULL);
+    LsmCpuAccountingSample first, second;
+    uint64_t totals[2][2] = {{0}}, idles[2][2] = {{0}};
+    char label[32];
+    const int length = snprintf(label, sizeof(label), "cpu%zu", selected);
+    const bool parsed = restored && read_after && consumed >= 0.10 &&
+        isfinite(elapsed) && elapsed > 0.0 &&
+        length > 0 && (size_t)length < sizeof(label) &&
+        native_cpu_oracle(before, "cpu", &totals[0][0], &idles[0][0]) &&
+        native_cpu_oracle(after, "cpu", &totals[0][1], &idles[0][1]) &&
+        native_cpu_oracle(before, label, &totals[1][0], &idles[1][0]) &&
+        native_cpu_oracle(after, label, &totals[1][1], &idles[1][1]) &&
+        lsm_cpu_accounting_parse(before, &first) &&
+        lsm_cpu_accounting_parse(after, &second);
+    g_free(before);
+    g_free(after);
+    REQUIRE(parsed);
+
+    LsmCpuInfo cpu = {.logical_cores = (unsigned)(selected + 1U)};
+    LsmCpuAccountingState state = {0};
+    lsm_cpu_accounting_apply(&cpu, &state, &first, true, elapsed);
+    lsm_cpu_accounting_apply(&cpu, &state, &second, false, elapsed);
+    double expected[2] = {0};
+    uint64_t busy_ticks = 0U;
+    for (size_t i = 0U; i < 2U; i++) {
+        REQUIRE(totals[i][1] > totals[i][0] && idles[i][1] >= idles[i][0]);
+        const uint64_t total_delta = totals[i][1] - totals[i][0];
+        const uint64_t idle_delta = idles[i][1] - idles[i][0];
+        REQUIRE(total_delta >= idle_delta);
+        const uint64_t busy = total_delta - idle_delta;
+        expected[i] = 100.0 * (double)busy / (double)total_delta;
+        if (i == 1U) busy_ticks = busy;
+    }
+    REQUIRE(cpu.usage_available && approximately(cpu.usage_percent, expected[0]));
+    REQUIRE(approximately(cpu.core_usage[selected], expected[1]));
+    const long ticks_per_second = sysconf(_SC_CLK_TCK);
+    REQUIRE(ticks_per_second > 0);
+    /* The measured workload must be visible in the pinned core's native
+     * busy accounting, allowing scheduler-tick quantisation and boundary
+     * accounting. Other activity may increase that core's total busy time. */
+    REQUIRE((double)busy_ticks + 3.0 >=
+        consumed * (double)ticks_per_second * 0.9);
     return true;
 }
 
@@ -778,6 +891,67 @@ static bool startup_contract(void)
     return true;
 }
 
+static bool application_catalog_contract(void)
+{
+    char user[1024], system[1024], applications[1024];
+    REQUIRE(path_for(user, sizeof(user), "home/applications"));
+    REQUIRE(path_for(system, sizeof(system), "catalog-system"));
+    REQUIRE(path_for(applications, sizeof(applications), "catalog-system/applications"));
+    REQUIRE(mkdir(user, 0700) == 0 && mkdir(system, 0700) == 0 &&
+            mkdir(applications, 0700) == 0);
+    REQUIRE(write_fixture("catalog-system/applications/org.test.Hidden.desktop",
+        "[Desktop Entry]\nType=Application\nName=Lower hidden\nExec=qualification-hidden\n"));
+    REQUIRE(write_fixture("home/applications/org.test.Hidden.desktop",
+        "[Desktop Entry]\nType=Application\nHidden=true\n"));
+    REQUIRE(write_fixture("catalog-system/applications/org.test.Malformed.desktop",
+        "[Desktop Entry]\nType=Application\nName=Lower malformed\nExec=qualification-masked\n"));
+    REQUIRE(write_fixture("home/applications/org.test.Malformed.desktop",
+        "this is not a desktop file\n"));
+    REQUIRE(write_fixture("catalog-system/applications/org.test.Qualification.desktop",
+        "[Desktop Entry]\nType=Application\nName=Lower priority\nExec=qualification-old\n"));
+    REQUIRE(write_fixture("home/applications/org.test.Qualification.desktop",
+        "[Desktop Entry]\nType=Application\nName=User application\n"
+        "Exec=env QUALIFICATION=1 /opt/qualification-new %U\n"
+        "Icon=qualification-icon\nStartupWMClass=QualificationWindow\n"));
+    REQUIRE(write_fixture("catalog-system/applications/org.test.Utility.desktop",
+        "[Desktop Entry]\nType=Application\nName=System utility\nExec=qualification-utility\n"
+        "NoDisplay=true\n"));
+    const char *old_dirs = getenv("XDG_DATA_DIRS");
+    char *saved_dirs = old_dirs ? strdup(old_dirs) : NULL;
+    REQUIRE(!old_dirs || saved_dirs != NULL);
+    if (setenv("XDG_DATA_DIRS", system, 1) != 0) {
+        free(saved_dirs);
+        return false;
+    }
+    LsmApplicationCatalog *catalog = lsm_application_catalog_create();
+    const bool restored = saved_dirs
+        ? setenv("XDG_DATA_DIRS", saved_dirs, 1) == 0
+        : unsetenv("XDG_DATA_DIRS") == 0;
+    free(saved_dirs);
+    REQUIRE(restored && catalog != NULL);
+    const LsmApplicationEntry *entry = lsm_application_catalog_lookup(
+        catalog, "qualification-new", "");
+    bool valid = entry && strcmp(entry->id, "org.test.Qualification") == 0 &&
+        strcmp(entry->name, "User application") == 0 &&
+        strcmp(entry->icon, "qualification-icon") == 0;
+    if (valid) {
+        valid = lsm_application_catalog_lookup(catalog, "QualificationWindow", "") == entry &&
+            lsm_application_catalog_lookup(catalog, "unknown",
+                "/opt/qualification-new --flag") == entry &&
+            lsm_application_catalog_lookup_cgroup(catalog,
+                "/user.slice/app.slice/app-org.test.Qualification.service") == entry &&
+            lsm_application_catalog_lookup(catalog, "qualification-old", "") == NULL &&
+            lsm_application_catalog_lookup(catalog, "qualification-hidden", "") == NULL &&
+            lsm_application_catalog_lookup(catalog, "qualification-masked", "") == NULL;
+    }
+    const LsmApplicationEntry *utility = lsm_application_catalog_lookup(
+        catalog, "qualification-utility", "");
+    valid = valid && utility && strcmp(utility->name, "System utility") == 0;
+    lsm_application_catalog_destroy(catalog);
+    REQUIRE(valid);
+    return true;
+}
+
 static bool capability_contract(void)
 {
     LsmCpuInfo cpu = {.temperature_critical_available = true,
@@ -893,7 +1067,9 @@ int main(int argc, char **argv)
         {"Memory detail refresh and exact overflow boundaries", memory_fields_contract},
         {"HID++ battery response and request wire contracts", peripheral_protocol_contract},
         {"Accelerator units, provider failures and counter recovery", accelerator_contract},
-        {"Concurrent large mount namespace and binary corruption rejection", filesystem_namespace_contract}
+        {"Concurrent large mount namespace and binary corruption rejection", filesystem_namespace_contract},
+        {"Native pinned CPU workload and independent scheduler counter oracle", native_cpu_workload_contract},
+        {"XDG application catalogue precedence, aliases and masking", application_catalog_contract}
     };
     unsigned failures = 0U, executed = 0U;
     for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
