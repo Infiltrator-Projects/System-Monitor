@@ -850,6 +850,87 @@ static bool persistence_contract(void)
     return true;
 }
 
+static bool persistence_failure_contract(void)
+{
+    const char *valid = "2024-02-29T23:59:59+1245,42,150.250,0.000,1,2,3,4\n";
+    double cpu = -1.0, memory = -1.0;
+    REQUIRE(lsm_process_recorder_parse_metrics(valid, &cpu, &memory));
+    REQUIRE(approximately(cpu, 150.25) && approximately(memory, 0.0));
+    REQUIRE(lsm_process_recorder_parse_metrics(
+        "1900-03-01T00:00:00-001932,42,0,100,0,0,0,1\r\n", &cpu, &memory));
+    REQUIRE(approximately(cpu, 0.0) && approximately(memory, 100.0));
+    const char *invalid[] = {
+        "1900-02-29T00:00:00+0000,42,1,2,3,4,5,6\n",
+        "2024-02-30T00:00:00+0000,42,1,2,3,4,5,6\n",
+        "2024-02-29T24:00:00+0000,42,1,2,3,4,5,6\n",
+        "2024-02-29T00:00:00+0060,42,1,2,3,4,5,6\n",
+        "2024-02-29T00:00:00+0000,0,1,2,3,4,5,6\n",
+        "2024-02-29T00:00:00+0000,42,nan,2,3,4,5,6\n",
+        "2024-02-29T00:00:00+0000,42,-1,2,3,4,5,6\n",
+        "2024-02-29T00:00:00+0000,42,1,101,3,4,5,6\n",
+        "2024-02-29T00:00:00+0000,42,1,2,18446744073709551616,4,5,6\n",
+        "2024-02-29T00:00:00+0000,42,1,2,3,4,5,4294967296\n",
+        "2024-02-29T00:00:00+0000,42,1,2,3,4,5,6,7\n",
+        "2024-02-29T00:00:00+0000,42,1,2,3,4,5,6"
+    };
+    for (size_t i = 0U; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        cpu = -1.0;
+        memory = -2.0;
+        REQUIRE(!lsm_process_recorder_parse_metrics(invalid[i], &cpu, &memory));
+        REQUIRE(cpu == -1.0 && memory == -2.0);
+    }
+    char path[1024];
+    REQUIRE(path_for(path, sizeof(path), "failure-history.tsv"));
+    struct LsmHistorySaveCoordinator *coordinator =
+        lsm_history_persistence_coordinator_create();
+    REQUIRE(coordinator != NULL);
+    LsmHistoryPersistenceRecord record = {
+        .key = "stable", .name = "A\tB\nC\rD", .user = "user",
+        .identity = "identity", .cpu_seconds = 12.5, .active_seconds = 30.25,
+        .read_bytes = 123U, .write_bytes = 456U, .peak_rss_bytes = 789U,
+        .first_seen = 100, .last_seen = 200
+    };
+    LsmHistorySaveRequest *request = lsm_history_persistence_request_create(
+        coordinator, fixture_root, path, &record, 1U, 1U);
+    REQUIRE(request != NULL);
+    bool written = false;
+    REQUIRE(lsm_history_persistence_request_write(request, &written) == 0 && written);
+    lsm_history_persistence_request_free(request);
+    const char expected[] = "# System-Monitor App History v1\n"
+        "stable\tA B C D\tuser\tidentity\t12.500000\t30.250000\t123\t456\t789\t100\t200\n";
+    char *contents = NULL;
+    REQUIRE(g_file_get_contents(path, &contents, NULL, NULL));
+    REQUIRE(strcmp(contents, expected) == 0);
+    g_free(contents);
+    record.cpu_seconds = NAN;
+    request = lsm_history_persistence_request_create(
+        coordinator, fixture_root, path, &record, 1U, 2U);
+    REQUIRE(request != NULL);
+    written = true;
+    REQUIRE(lsm_history_persistence_request_write(request, &written) == ERANGE && !written);
+    REQUIRE(lsm_history_persistence_latest_written(coordinator) == 1U);
+    lsm_history_persistence_request_free(request);
+    REQUIRE(g_file_get_contents(path, &contents, NULL, NULL));
+    REQUIRE(strcmp(contents, expected) == 0);
+    g_free(contents);
+    char blocked[1024];
+    REQUIRE(path_for(blocked, sizeof(blocked), "blocked-history"));
+    REQUIRE(mkdir(blocked, 0700) == 0);
+    record.cpu_seconds = 30.0;
+    request = lsm_history_persistence_request_create(
+        coordinator, fixture_root, blocked, &record, 1U, 3U);
+    REQUIRE(request != NULL);
+    written = true;
+    REQUIRE(lsm_history_persistence_request_write(request, &written) != 0 && !written);
+    REQUIRE(lsm_history_persistence_latest_written(coordinator) == 1U);
+    lsm_history_persistence_request_free(request);
+    lsm_history_persistence_coordinator_release(coordinator);
+    REQUIRE(g_file_get_contents(path, &contents, NULL, NULL));
+    REQUIRE(strcmp(contents, expected) == 0);
+    g_free(contents);
+    return true;
+}
+
 static bool startup_contract(void)
 {
     char system[1024], directory[1024];
@@ -888,6 +969,81 @@ static bool startup_contract(void)
         entry.source_identity, entry.origin_identity, false, &error));
     if (error) g_error_free(error);
     REQUIRE(unsetenv("XDG_CONFIG_DIRS") == 0);
+    return true;
+}
+
+static bool startup_policy_contract(void)
+{
+    char first[1024], second[1024], first_auto[1024], second_auto[1024];
+    char home_auto[1024], dirs[2048];
+    REQUIRE(path_for(first, sizeof(first), "startup-first"));
+    REQUIRE(path_for(second, sizeof(second), "startup-second"));
+    REQUIRE(path_for(first_auto, sizeof(first_auto), "startup-first/autostart"));
+    REQUIRE(path_for(second_auto, sizeof(second_auto), "startup-second/autostart"));
+    REQUIRE(path_for(home_auto, sizeof(home_auto), "home/autostart"));
+    REQUIRE(mkdir(first, 0700) == 0 && mkdir(second, 0700) == 0 &&
+            mkdir(first_auto, 0700) == 0 && mkdir(second_auto, 0700) == 0);
+    REQUIRE(mkdir(home_auto, 0700) == 0 || errno == EEXIST);
+    const int n = snprintf(dirs, sizeof(dirs), "%s:%s", first, second);
+    REQUIRE(n > 0 && (size_t)n < sizeof(dirs));
+    const struct { const char *path; const char *data; } fixtures[] = {
+        {"startup-first/autostart/visibility.desktop", "[Desktop Entry]\nType=Application\nName=Visible\nExec=/bin/true\nOnlyShowIn=Other;Qualification;\nTryExec=/bin/true\n"},
+        {"startup-first/autostart/excluded.desktop", "[Desktop Entry]\nType=Application\nName=Excluded\nExec=/bin/true\nNotShowIn=Qualification;\n"},
+        {"startup-first/autostart/missing.desktop", "[Desktop Entry]\nType=Application\nName=Missing\nExec=/bin/true\nTryExec=/nonexistent-qualification-program\n"},
+        {"startup-first/autostart/directory.desktop", "[Desktop Entry]\nType=Application\nName=Directory\nExec=/bin/true\nTryExec=/bin\n"},
+        {"startup-first/autostart/gnome.desktop", "[Desktop Entry]\nType=Application\nName=Disabled\nExec=/bin/true\nX-GNOME-Autostart-enabled=false\n"},
+        {"startup-first/autostart/precedence.desktop", "[Desktop Entry]\nType=Application\nName=First\nExec=/bin/true\n"},
+        {"startup-second/autostart/precedence.desktop", "[Desktop Entry]\nType=Application\nName=Second\nExec=/bin/true\n"},
+        {"startup-first/autostart/masked.desktop", "[Desktop Entry]\nType=Application\nName=Lower\nExec=/bin/true\n"},
+        {"home/autostart/masked.desktop", "[Desktop Entry]\nType=Application\nHidden=true\n"},
+        {"startup-first/autostart/broken.desktop", "[Desktop Entry]\nType=Application\nName=Lower\nExec=/bin/true\n"},
+        {"home/autostart/broken.desktop", "invalid desktop file\n"}
+    };
+    for (size_t i = 0U; i < sizeof(fixtures) / sizeof(fixtures[0]); i++)
+        REQUIRE(write_fixture(fixtures[i].path, fixtures[i].data));
+    const char *previous_dirs = getenv("XDG_CONFIG_DIRS");
+    const char *previous_desktop = getenv("XDG_CURRENT_DESKTOP");
+    char *saved_dirs = previous_dirs ? strdup(previous_dirs) : NULL;
+    char *saved_desktop = previous_desktop ? strdup(previous_desktop) : NULL;
+    REQUIRE((!previous_dirs || saved_dirs) && (!previous_desktop || saved_desktop));
+    REQUIRE(setenv("XDG_CONFIG_DIRS", dirs, 1) == 0 &&
+            setenv("XDG_CURRENT_DESKTOP", "OtherDesktop:Qualification", 1) == 0);
+    LsmStartupEntry *entries = NULL;
+    size_t count = 0U;
+    const bool collected = lsm_startup_backend_collect(&entries, &count);
+    const bool restored_dirs = saved_dirs ? setenv("XDG_CONFIG_DIRS", saved_dirs, 1) == 0
+        : unsetenv("XDG_CONFIG_DIRS") == 0;
+    const bool restored_desktop = saved_desktop
+        ? setenv("XDG_CURRENT_DESKTOP", saved_desktop, 1) == 0
+        : unsetenv("XDG_CURRENT_DESKTOP") == 0;
+    free(saved_dirs);
+    free(saved_desktop);
+    REQUIRE(collected && restored_dirs && restored_desktop);
+    const struct { const char *id; bool enabled; bool user; const char *name; } expected[] = {
+        {"visibility.desktop", true, false, "Visible"},
+        {"excluded.desktop", false, false, "Excluded"},
+        {"missing.desktop", false, false, "Missing"},
+        {"directory.desktop", false, false, "Directory"},
+        {"gnome.desktop", false, false, "Disabled"},
+        {"precedence.desktop", true, false, "First"},
+        {"masked.desktop", false, true, "masked.desktop"}
+    };
+    bool valid = true;
+    for (size_t i = 0U; i < sizeof(expected) / sizeof(expected[0]); i++) {
+        size_t matches = 0U;
+        for (size_t j = 0U; j < count; j++) {
+            if (strcmp(entries[j].id, expected[i].id) != 0) continue;
+            matches++;
+            valid = valid && entries[j].enabled == expected[i].enabled &&
+                entries[j].user_entry == expected[i].user &&
+                strcmp(entries[j].name, expected[i].name) == 0;
+        }
+        valid = valid && matches == 1U;
+    }
+    for (size_t j = 0U; j < count; j++)
+        valid = valid && strcmp(entries[j].id, "broken.desktop") != 0;
+    lsm_startup_backend_free(entries);
+    REQUIRE(valid);
     return true;
 }
 
@@ -1069,7 +1225,9 @@ int main(int argc, char **argv)
         {"Accelerator units, provider failures and counter recovery", accelerator_contract},
         {"Concurrent large mount namespace and binary corruption rejection", filesystem_namespace_contract},
         {"Native pinned CPU workload and independent scheduler counter oracle", native_cpu_workload_contract},
-        {"XDG application catalogue precedence, aliases and masking", application_catalog_contract}
+        {"XDG application catalogue precedence, aliases and masking", application_catalog_contract},
+        {"XDG startup desktop visibility, TryExec and precedence", startup_policy_contract},
+        {"Recording import corruption and history atomic failure preservation", persistence_failure_contract}
     };
     unsigned failures = 0U, executed = 0U;
     for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {

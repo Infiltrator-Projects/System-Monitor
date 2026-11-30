@@ -1,4 +1,4 @@
-CPU and per-core topology|OPEN
+CPU and per-core topology|QUALIFIED
 Memory and SMBIOS accounting|QUALIFIED
 Physical storage and network workloads|OPEN
 Filesystem mount failure and recovery|QUALIFIED

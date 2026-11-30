@@ -8,7 +8,7 @@ No check is considered passed merely because it was implemented or compiled.
 
 | Contract | New qualification coverage | Outstanding independent evidence |
 | --- | --- | --- |
-| CPU accounting | Baseline, known arithmetic, idle, counter rollback, malformed record | Per-core disappearance/reappearance, overflow and missing event fixtures passed in 1.0.264; native pinned workload and independent scheduler-counter comparison added; execution pending |
+| CPU accounting | Baseline, known arithmetic, idle, counter rollback, malformed record | QUALIFIED: 1.0.269 Verify run 46346291681, source job 141609242504, passed counter arithmetic, core disappearance/reappearance, overflow, missing event counters, native pinned workload and independent scheduler-counter comparison, including ASan/UBSan. These tests remain mandatory. |
 | Memory | Exact kernel total, fixture availability, native consistency | QUALIFIED: 1.0.267 Verify run 46343600145, job 141600683537, passed native memory consistency, exact detail fields, refresh/missing values, overflow rejection, exact SMBIOS inventory and every truncated prefix; repeated under ASan/UBSan. These tests remain mandatory. |
 | Storage | Sector conversion, latency, activity, counter rollback | Physical topology changes, device identity and real I/O load |
 | Network | Native inventory bounds | Independent interface counters, loopback workload, link transitions |
@@ -18,8 +18,8 @@ No check is considered passed merely because it was implemented or compiled.
 | Battery and peripherals | Native inventory bounds | HID++ wire-format fixtures passed in 1.0.267, including ASan/UBSan; power-supply, BlueZ and device removal outstanding |
 | Process identity/control | Linux and Windows disposable child, stale identity, priority and affinity, forced end | Linux tree control and CPU/I/O policy restoration, Windows reversible efficiency, tree races and graceful tree edge cases; native graceful close and suspend/resume passed in 1.0.263; snapshot-based native tree suspend/resume/end with real descendants passed in 1.0.264 but regressed intermittently in 1.0.266; precise-clock discovery and bounded pre-action retries plus independent descendant thread verification passed in 1.0.267, Windows job 141601601868 |
 | Process worker | Burst requests, repeated lifecycle, sanitizer and race execution | Deterministic failure injection and abandoned-worker ownership |
-| History, recording and exports | Real persistence generation order, ring wrap and gap, recorded metrics, stale export selection, snapshots | Full schema/escaping, interrupted writes, collision/permission and reload tests |
-| Startup | Isolated system/user overrides, enable/disable, path containment | Desktop visibility/TryExec and startup precedence outstanding; independent application catalogue precedence, aliases and masking added, execution pending |
+| History, recording and exports | Real persistence generation order, ring wrap and gap, recorded metrics, stale export selection, snapshots | New malformed CSV reload, exact TSV field normalization and atomic write failure preservation fixtures pending execution; model reload, export escaping and permission failure tests remain outstanding |
+| Startup | Isolated system/user overrides, enable/disable, path containment | Application catalogue precedence, aliases and masking passed in 1.0.269, including ASan/UBSan. New desktop visibility, TryExec and startup precedence fixtures pending execution; native Windows startup integration remains outstanding. |
 | Services and users | GTK pages constructed | Isolated D-Bus action/reply fixtures, permissions, session lifetime |
 | UI | Real GTK all-nine-page navigation and small-display layout | Theme/font/graph/search/sort/dialog tests; Windows all-page parity |
 | Time and calendars | No new independent tests yet | Civil offsets, duration, canonical independent resource integration |
