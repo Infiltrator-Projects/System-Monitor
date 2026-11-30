@@ -8,22 +8,22 @@ No check is considered passed merely because it was implemented or compiled.
 
 | Contract | New qualification coverage | Outstanding independent evidence |
 | --- | --- | --- |
-| CPU accounting | Baseline, known arithmetic, idle, counter rollback, malformed record | New per-core disappearance/reappearance, overflow and missing event fixtures pending execution; native workload comparison |
-| Memory | Exact kernel total, fixture availability, native consistency | All accounting fields, overflow boundaries; new exact SMBIOS inventory and truncated-table rejection pending execution |
+| CPU accounting | Baseline, known arithmetic, idle, counter rollback, malformed record | Per-core disappearance/reappearance, overflow and missing event fixtures passed in 1.0.264; native workload comparison outstanding |
+| Memory | Exact kernel total, fixture availability, native consistency | Exact SMBIOS inventory and truncated-table rejection passed in 1.0.264; all accounting fields and overflow boundaries outstanding |
 | Storage | Sector conversion, latency, activity, counter rollback | Physical topology changes, device identity and real I/O load |
 | Network | Native inventory bounds | Independent interface counters, loopback workload, link transitions |
 | Pressure | True zero, missing full metric, invalid numeric input | Native pressure/load correlation, malformed permutations |
 | Filesystems | Independent capacity, blocked reader, deduplication, recovery, malformed membership | Large namespace and concurrent collector stress |
 | GPU / NPU | Explicit zero vs unavailable and thermal boundary | NVML, Intel, AMD, accelerator driver fixtures; physical hardware |
 | Battery and peripherals | Native inventory bounds | Power-supply, BlueZ, HID++ protocol and device removal fixtures |
-| Process identity/control | Linux and Windows disposable child, stale identity, priority and affinity, forced end | Linux tree control and CPU/I/O policy restoration, Windows reversible efficiency, tree races and graceful tree edge cases; native graceful close and suspend/resume passed in 1.0.263; snapshot-based native tree suspend/resume/end with real descendants pending execution |
+| Process identity/control | Linux and Windows disposable child, stale identity, priority and affinity, forced end | Linux tree control and CPU/I/O policy restoration, Windows reversible efficiency, tree races and graceful tree edge cases; native graceful close and suspend/resume passed in 1.0.263; snapshot-based native tree suspend/resume/end with real descendants passed in 1.0.264 |
 | Process worker | Burst requests, repeated lifecycle, sanitizer and race execution | Deterministic failure injection and abandoned-worker ownership |
 | History, recording and exports | Real persistence generation order, ring wrap and gap, recorded metrics, stale export selection, snapshots | Full schema/escaping, interrupted writes, collision/permission and reload tests |
 | Startup | Isolated system/user overrides, enable/disable, path containment | Desktop visibility/TryExec, invalid precedence, app catalogue |
 | Services and users | GTK pages constructed | Isolated D-Bus action/reply fixtures, permissions, session lifetime |
 | UI | Real GTK all-nine-page navigation and small-display layout | Theme/font/graph/search/sort/dialog tests; Windows all-page parity |
 | Time and calendars | No new independent tests yet | Civil offsets, duration, canonical independent resource integration |
-| Installation | New archive fixture and CI package operations | New artifact-focused package verification, corrupt archives, offline install, upgrade, rollback and removal |
+| Installation | New archive fixture and CI package operations | 1.0.264 passed exact Linux artifact integrity, corrupt-source fixture, disconnected install, native rebuild/reinstall, launch and removal; historical upgrade from hash-pinned 1.0.244 and installed-state preservation for both corrupt archives pending execution |
 | Platform compatibility | Strict native-header compilation and native/i386 ABI probe | New 32-bit, sanitizer and dependency compatibility results |
 | Long-run cost | Repeated worker lifecycle | Measured sustained CPU, memory, handle and thread growth |
 

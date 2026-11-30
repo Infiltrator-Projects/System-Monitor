@@ -199,6 +199,18 @@ jobs:
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: system-monitor-linux-release
+      - name: Fetch and authenticate the historical upgrade baseline
+        shell: bash
+        run: |
+          set -euxo pipefail
+          curl --fail --show-error --location --retry 3 \
+            --output "$RUNNER_TEMP/upgrade-baseline.deb" \
+            "https://github.com/Infiltrator-Projects/System-Monitor/releases/download/v1.0.244/system-monitor_1.0.244_amd64.deb"
+          printf '%s  %s\n' \
+            '8e6ab7e5215369abc5c667fa489f2817655493495887da32507f501ab7d2234d' \
+            "$RUNNER_TEMP/upgrade-baseline.deb" | sha256sum -c -
+          test "$(dpkg-deb -f "$RUNNER_TEMP/upgrade-baseline.deb" Package)" = system-monitor
+          test "$(dpkg-deb -f "$RUNNER_TEMP/upgrade-baseline.deb" Version)" = 1.0.244
       - name: Qualify disconnected install, native upgrade, launch and removal
         shell: bash
         run: |
@@ -219,12 +231,67 @@ jobs:
           status=0
           timeout 8s xvfb-run -a /Programs/system-monitor || status=$?
           test "$status" -eq 124
+          # The installed candidate must survive a rejected download of either
+          # pinned archive. The substitute downloader supplies bytes, not a
+          # mocked successful hash check, and no network is available.
+          test "$(sed -n "s/^source_revision='\([0-9a-f]\{40\}\)'$/\1/p" "$installer")" = "$GITHUB_SHA"
+          source_digest=$(sed -n "s/^source_sha256='\([0-9a-f]\{64\}\)'$/\1/p" "$installer")
+          test "${#source_digest}" -eq 64
+          fixture="$RUNNER_TEMP/installer-rejection"
+          mkdir -p "$fixture/bin"
+          curl --fail --show-error --location --retry 3 \
+            --output "$fixture/source.tar.gz" \
+            "https://codeload.github.com/Infiltrator-Projects/System-Monitor/tar.gz/$GITHUB_SHA"
+          printf '%s  %s\n' "$source_digest" "$fixture/source.tar.gz" | sha256sum -c -
+          printf 'corrupt archive\n' > "$fixture/corrupt.tar.gz"
+          cat > "$fixture/bin/curl" <<'DOWNLOADER'
+          #!/bin/sh
+          set -eu
+          while [ "$#" -gt 0 ]; do
+              if [ "$1" = --output ]; then
+                  shift
+                  case "$QUALIFICATION_FAILURE:$1" in
+                      common:*/system-monitor.tar.gz)
+                          exec /bin/cp "$QUALIFICATION_FIXTURE/source.tar.gz" "$1" ;;
+                      *) exec /bin/cp "$QUALIFICATION_FIXTURE/corrupt.tar.gz" "$1" ;;
+                  esac
+              fi
+              shift
+          done
+          exit 1
+          DOWNLOADER
+          chmod +x "$fixture/bin/curl"
+          sha256sum /Programs/system-monitor > "$fixture/program.sha256"
+          for failure in source common; do
+            if sudo unshare -n env PATH="$fixture/bin:/usr/bin:/bin" \
+                QUALIFICATION_FAILURE="$failure" QUALIFICATION_FIXTURE="$fixture" \
+                "./$installer" --system-package-mode > "$fixture/$failure.log" 2>&1; then
+              cat "$fixture/$failure.log"
+              echo "FAIL: corrupted $failure archive accepted" >&2
+              exit 1
+            fi
+            case "$failure" in
+              source) grep -F 'Unable to download the release source. Nothing was installed.' "$fixture/$failure.log" ;;
+              common) grep -F 'Unable to download the shared-library source. Nothing was installed.' "$fixture/$failure.log" ;;
+            esac
+            sha256sum -c "$fixture/program.sha256"
+            test "$(dpkg-query -W -f='${Status}' system-monitor)" = "install ok installed"
+            test "$(dpkg-query -W -f='${Version}' system-monitor)" = "$version"
+            (cd /System/Resources/Fonts && sha256sum -c "$RUNNER_TEMP/fonts.sha256")
+          done
+          # Exercise a real historical package, not a fabricated version or a
+          # same-version reinstall. Fonts are already authenticated locally.
+          sudo unshare -n dpkg --install "$RUNNER_TEMP/upgrade-baseline.deb"
+          test "$(dpkg-query -W -f='${Version}' system-monitor)" = 1.0.244
+          test "$(dpkg-query -W -f='${Status}' system-monitor)" = "install ok installed"
           mkdir -p "$RUNNER_TEMP/native-build"
           sudo "./$installer" --system-package-mode --build-only --output "$RUNNER_TEMP/native-build"
           native="$RUNNER_TEMP/native-build/system-monitor_${version}_amd64.deb"
           test "$(dpkg-deb -f "$native" Version)" = "$version"
           sudo unshare -n dpkg --install "$native"
           test "$(dpkg-query -W -f='${Status}' system-monitor)" = "install ok installed"
+          test "$(dpkg-query -W -f='${Version}' system-monitor)" = "$version"
+          (cd /System/Resources/Fonts && sha256sum -c "$RUNNER_TEMP/fonts.sha256")
           status=0
           timeout 8s xvfb-run -a /Programs/system-monitor || status=$?
           test "$status" -eq 124
