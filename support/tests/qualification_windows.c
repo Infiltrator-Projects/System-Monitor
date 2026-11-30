@@ -114,6 +114,28 @@ static bool process_contract(void)
     } else {
         puts("NOT QUALIFIED: multi-group affinity requires a group-aware contract.");
     }
+    /* SuspendThread returns the previous native thread suspend count.
+     * Immediately undo our observation's increment; the net state is intact. */
+    REQUIRE(!lsm_process_control(pid, instance + 1U, LSM_PROCESS_CONTROL_SUSPEND));
+    DWORD prior = SuspendThread(child.hThread);
+    REQUIRE(prior != (DWORD)-1);
+    REQUIRE(ResumeThread(child.hThread) == prior + 1U);
+    REQUIRE(prior == 0U);
+    REQUIRE(lsm_process_control(pid, instance, LSM_PROCESS_CONTROL_SUSPEND));
+    prior = SuspendThread(child.hThread);
+    REQUIRE(prior != (DWORD)-1);
+    REQUIRE(ResumeThread(child.hThread) == prior + 1U);
+    REQUIRE(prior == 1U);
+    REQUIRE(!lsm_process_control(pid, instance + 1U, LSM_PROCESS_CONTROL_RESUME));
+    prior = SuspendThread(child.hThread);
+    REQUIRE(prior != (DWORD)-1);
+    REQUIRE(ResumeThread(child.hThread) == prior + 1U);
+    REQUIRE(prior == 1U);
+    REQUIRE(lsm_process_control(pid, instance, LSM_PROCESS_CONTROL_RESUME));
+    prior = SuspendThread(child.hThread);
+    REQUIRE(prior != (DWORD)-1);
+    REQUIRE(ResumeThread(child.hThread) == prior + 1U);
+    REQUIRE(prior == 0U);
     REQUIRE(!lsm_process_control(pid, instance, LSM_PROCESS_CONTROL_TERMINATE));
     REQUIRE(GetLastError() == ERROR_NOT_SUPPORTED);
     REQUIRE(WaitForSingleObject(child.hProcess, 0U) == WAIT_TIMEOUT);
@@ -262,6 +284,6 @@ int main(int argc, char **argv)
     const bool workers = worker_contract();
     printf("%s: repeated worker lifetime\n", workers ? "PASS" : "FAIL");
     puts("NOT QUALIFIED: Windows App History, Startup Apps, Users, Details, Services, File Systems.");
-    puts("NOT QUALIFIED: Windows reversible efficiency, suspend/resume and tree operations.");
+    puts("NOT QUALIFIED: Windows reversible efficiency and tree operations.");
     return telemetry && processes && graceful && workers ? EXIT_SUCCESS : EXIT_FAILURE;
 }

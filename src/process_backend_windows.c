@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file process_backend_windows.c
- * @brief Initial read-only Windows implementation of the process backend.
+ * @brief Native Windows process collection and identity-checked control.
  *
  * The first Windows process slice deliberately favours trustworthy native data
  * over breadth. Tool Help supplies process identity and parent/thread counts;
@@ -917,6 +917,37 @@ static bool graceful_close_process(HANDLE process, DWORD pid)
     return true;
 }
 
+/* The Win32 thread APIs do not provide a process-wide transaction. Use
+ * the native process suspension operation against the already verified
+ * process object, never a sequence of numeric thread IDs that can be reused.
+ * Resolve the NT entry points at runtime and report unsupported platforms. */
+typedef LONG (NTAPI *LsmNativeSuspendResume)(HANDLE);
+typedef ULONG (NTAPI *LsmNativeStatusError)(LONG);
+
+static bool native_suspend_resume(HANDLE process, bool suspend)
+{
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (!ntdll) return false;
+    FARPROC raw_operation = GetProcAddress(ntdll,
+        suspend ? "NtSuspendProcess" : "NtResumeProcess");
+    FARPROC raw_error = GetProcAddress(ntdll, "RtlNtStatusToDosError");
+    if (!raw_operation || !raw_error) return unsupported_process_operation();
+    LsmNativeSuspendResume operation;
+    LsmNativeStatusError translate_error;
+    _Static_assert(sizeof(operation) == sizeof(raw_operation),
+                   "Windows native function pointer representation");
+    _Static_assert(sizeof(translate_error) == sizeof(raw_error),
+                   "Windows native error function pointer representation");
+    memcpy(&operation, &raw_operation, sizeof(operation));
+    memcpy(&translate_error, &raw_error, sizeof(translate_error));
+    const LONG status = operation(process);
+    if (status < 0) {
+        SetLastError((DWORD)translate_error(status));
+        return false;
+    }
+    return true;
+}
+
 bool lsm_process_control(LsmProcessId pid,
                          LsmProcessInstanceId instance_id,
                          LsmProcessControl action)
@@ -924,10 +955,9 @@ bool lsm_process_control(LsmProcessId pid,
     switch (action) {
         case LSM_PROCESS_CONTROL_TERMINATE:
         case LSM_PROCESS_CONTROL_FORCE_TERMINATE:
-            break;
         case LSM_PROCESS_CONTROL_SUSPEND:
         case LSM_PROCESS_CONTROL_RESUME:
-            return unsupported_process_operation();
+            break;
         default:
             SetLastError(ERROR_INVALID_PARAMETER);
             return false;
@@ -939,13 +969,19 @@ bool lsm_process_control(LsmProcessId pid,
         SetLastError(ERROR_INVALID_PARAMETER);
         return false;
     }
-    const DWORD access = action == LSM_PROCESS_CONTROL_FORCE_TERMINATE
-        ? PROCESS_TERMINATE : 0U;
+    const bool suspend_resume = action == LSM_PROCESS_CONTROL_SUSPEND ||
+                                action == LSM_PROCESS_CONTROL_RESUME;
+    const DWORD access = suspend_resume ? PROCESS_SUSPEND_RESUME :
+        (action == LSM_PROCESS_CONTROL_FORCE_TERMINATE ? PROCESS_TERMINATE : 0U);
     HANDLE process = open_control_process(pid, instance_id, access);
     if (!process) return false;
-    const bool okay = action == LSM_PROCESS_CONTROL_FORCE_TERMINATE
-        ? TerminateProcess(process, 1U) != FALSE
-        : graceful_close_process(process, (DWORD)pid);
+    bool okay = false;
+    if (suspend_resume)
+        okay = native_suspend_resume(process, action == LSM_PROCESS_CONTROL_SUSPEND);
+    else if (action == LSM_PROCESS_CONTROL_FORCE_TERMINATE)
+        okay = TerminateProcess(process, 1U) != FALSE;
+    else
+        okay = graceful_close_process(process, (DWORD)pid);
     return finish_control(process, okay);
 }
 

@@ -2887,6 +2887,8 @@ static void windows_process_menu(LsmWindowsUiState *state, int row, POINT point)
         DestroyMenu(menu);
         return;
     }
+    AppendMenuW(menu, MF_STRING, 202U, L"Suspend process");
+    AppendMenuW(menu, MF_STRING, 203U, L"Resume process");
     AppendMenuW(menu, MF_STRING, 201U, L"Request application close");
     AppendMenuW(menu, MF_STRING, 200U, L"Force end process...");
     const UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
@@ -2897,6 +2899,9 @@ static void windows_process_menu(LsmWindowsUiState *state, int row, POINT point)
     if (command >= 100U && command < 105U) {
         okay = lsm_process_set_priority(pid, instance_id,
             (LsmProcessPriority)(command - 100U));
+    } else if (command == 202U || command == 203U) {
+        okay = lsm_process_control(pid, instance_id,
+            command == 202U ? LSM_PROCESS_CONTROL_SUSPEND : LSM_PROCESS_CONTROL_RESUME);
     } else if (command == 201U) {
         okay = lsm_process_control(pid, instance_id, LSM_PROCESS_CONTROL_TERMINATE);
     } else if (command == 200U) {
