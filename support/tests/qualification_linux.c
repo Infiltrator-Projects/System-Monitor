@@ -202,7 +202,7 @@ static bool cpu_topology_contract(void)
 static bool memory_inventory_contract(void)
 {
     /* SMBIOS type 17, independently encoded little-endian records. The first
-     * describes an 8 GiB DDR4 DIMM at 2666 MT/s; the second is an empty slot. */
+     * describes an 8589934592-byte DDR4 DIMM at 2666 MHz; the second is empty. */
     unsigned char table[128] = {0};
     table[0] = 17U;
     table[1] = 0x22U;
