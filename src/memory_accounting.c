@@ -104,18 +104,29 @@ bool lsm_memory_accounting_read(const char *path, LsmMemoryInfo *memory,
     if (!complete || !have_available)
         return false;
 
-    memory->available_bytes = available;
-    if (have_committed) memory->committed_bytes = committed;
-    if (have_commit_limit) memory->commit_limit_bytes = commit_limit;
-    if (refresh_details) {
-        if (have_cached || have_reclaimable || have_shared) {
-            const uint64_t combined =
-                lsm_u64_add_saturating(cached, reclaimable);
-            memory->cached_bytes = combined >= shared
-                ? combined - shared : 0U;
+    /* Compute the cache difference before publishing any fields. Subtract
+     * shared memory before adding the remaining components so a representable
+     * result is not lost to premature saturation of an intermediate sum. */
+    uint64_t cache_bytes = 0U;
+    const uint64_t original_reclaimable = reclaimable;
+    if (refresh_details && (have_cached || have_reclaimable || have_shared)) {
+        if (cached >= shared) cached -= shared;
+        else {
+            shared -= cached;
+            cached = 0U;
+            reclaimable = reclaimable >= shared ? reclaimable - shared : 0U;
         }
+        if (!lsm_u64_add_checked(cached, reclaimable, &cache_bytes))
+            return false;
+    }
+
+    memory->available_bytes = available;
+    memory->committed_bytes = have_committed ? committed : 0U;
+    memory->commit_limit_bytes = have_commit_limit ? commit_limit : 0U;
+    if (refresh_details) {
+        memory->cached_bytes = cache_bytes;
         memory->kernel_reclaimable_bytes =
-            have_reclaimable ? reclaimable : 0U;
+            have_reclaimable ? original_reclaimable : 0U;
         memory->kernel_nonreclaimable_bytes =
             have_nonreclaimable ? nonreclaimable : 0U;
         memory->page_tables_bytes = have_page_tables ? page_tables : 0U;

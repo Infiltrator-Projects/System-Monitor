@@ -9,13 +9,13 @@ No check is considered passed merely because it was implemented or compiled.
 | Contract | New qualification coverage | Outstanding independent evidence |
 | --- | --- | --- |
 | CPU accounting | Baseline, known arithmetic, idle, counter rollback, malformed record | Per-core disappearance/reappearance, overflow and missing event fixtures passed in 1.0.264; native workload comparison outstanding |
-| Memory | Exact kernel total, fixture availability, native consistency | Exact SMBIOS inventory and truncated-table rejection passed in 1.0.264; all accounting fields and overflow boundaries outstanding |
+| Memory | Exact kernel total, fixture availability, native consistency | Exact SMBIOS inventory and truncated-table rejection passed in 1.0.264; new detail-field and overflow fixtures pending execution |
 | Storage | Sector conversion, latency, activity, counter rollback | Physical topology changes, device identity and real I/O load |
 | Network | Native inventory bounds | Independent interface counters, loopback workload, link transitions |
 | Pressure | True zero, missing full metric, invalid numeric input | Native pressure/load correlation, malformed permutations |
 | Filesystems | Independent capacity, blocked reader, deduplication, recovery, malformed membership | Large namespace and concurrent collector stress |
-| GPU / NPU | Explicit zero vs unavailable and thermal boundary | NVML, Intel, AMD, accelerator driver fixtures; physical hardware |
-| Battery and peripherals | Native inventory bounds | Power-supply, BlueZ, HID++ protocol and device removal fixtures |
+| GPU / NPU | Explicit zero vs unavailable and thermal boundary | New generic accelerator and IVPU fixtures pending execution; NVML, Intel and AMD GPU providers and physical hardware outstanding |
+| Battery and peripherals | Native inventory bounds | New HID++ wire-format fixtures pending execution; power-supply, BlueZ and device removal outstanding |
 | Process identity/control | Linux and Windows disposable child, stale identity, priority and affinity, forced end | Linux tree control and CPU/I/O policy restoration, Windows reversible efficiency, tree races and graceful tree edge cases; native graceful close and suspend/resume passed in 1.0.263; snapshot-based native tree suspend/resume/end with real descendants passed in 1.0.264 |
 | Process worker | Burst requests, repeated lifecycle, sanitizer and race execution | Deterministic failure injection and abandoned-worker ownership |
 | History, recording and exports | Real persistence generation order, ring wrap and gap, recorded metrics, stale export selection, snapshots | Full schema/escaping, interrupted writes, collision/permission and reload tests |
@@ -23,7 +23,7 @@ No check is considered passed merely because it was implemented or compiled.
 | Services and users | GTK pages constructed | Isolated D-Bus action/reply fixtures, permissions, session lifetime |
 | UI | Real GTK all-nine-page navigation and small-display layout | Theme/font/graph/search/sort/dialog tests; Windows all-page parity |
 | Time and calendars | No new independent tests yet | Civil offsets, duration, canonical independent resource integration |
-| Installation | New archive fixture and CI package operations | 1.0.264 passed exact Linux artifact integrity, corrupt-source fixture, disconnected install, native rebuild/reinstall, launch and removal; historical upgrade from hash-pinned 1.0.244 and installed-state preservation for both corrupt archives pending execution |
+| Installation | New archive fixture and CI package operations | QUALIFIED: 1.0.265 Verify run 46339424994, jobs 141588339018 and 141588971328, passed exact artifact integrity, disconnected installation, historical upgrade from hash-pinned 1.0.244, native rebuild/reinstall, launch, removal, and installed-state preservation after both corrupt archive cases. These checks remain mandatory for every revision. |
 | Platform compatibility | Strict native-header compilation and native/i386 ABI probe | New 32-bit, sanitizer and dependency compatibility results |
 | Long-run cost | Repeated worker lifecycle | Measured sustained CPU, memory, handle and thread growth |
 

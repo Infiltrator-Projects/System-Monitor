@@ -13,6 +13,8 @@
 #include "filesystem_inventory.h"
 #include "memory_accounting.h"
 #include "smbios_memory.h"
+#include "npu_telemetry.h"
+#include "logitech_hidpp_protocol.h"
 #include "history_persistence.h"
 #include "process_recorder.h"
 #include "sample_history.h"
@@ -154,6 +156,135 @@ static bool accounting_contract(void)
     REQUIRE(approximately(pressure.some_avg10, 0.0) && pressure.some_total_us == 123U);
     REQUIRE(!lsm_pressure_parse("some avg10=NaN avg60=2 avg300=4 total=123\n",
                                 &pressure));
+    return true;
+}
+
+static bool memory_fields_contract(void)
+{
+    char path[1024];
+    REQUIRE(path_for(path, sizeof(path), "meminfo-fields"));
+    REQUIRE(write_fixture("meminfo-fields",
+        "MemAvailable: 2048 kB\nCached: 512 kB\nSReclaimable: 128 kB\n"
+        "Shmem: 64 kB\nCommitted_AS: 8192 kB\nCommitLimit: 4096 kB\n"
+        "SUnreclaim: 32 kB\nPageTables: 16 kB\nHardwareCorrupted: 4 kB\n"));
+    LsmMemoryInfo memory = {0};
+    REQUIRE(lsm_memory_accounting_read(path, &memory, true));
+    REQUIRE(memory.available_bytes == 2097152U);
+    REQUIRE(memory.cached_bytes == 589824U);
+    REQUIRE(memory.committed_bytes == 8388608U && memory.commit_limit_bytes == 4194304U);
+    REQUIRE(memory.kernel_reclaimable_bytes == 131072U);
+    REQUIRE(memory.kernel_nonreclaimable_bytes == 32768U);
+    REQUIRE(memory.page_tables_bytes == 16384U && memory.hardware_corrupted_bytes == 4096U);
+    REQUIRE(write_fixture("meminfo-fields", "MemAvailable: 0 kB\n"));
+    REQUIRE(lsm_memory_accounting_read(path, &memory, false));
+    REQUIRE(memory.available_bytes == 0U && memory.cached_bytes == 589824U);
+    REQUIRE(memory.committed_bytes == 0U && memory.commit_limit_bytes == 0U);
+    REQUIRE(lsm_memory_accounting_read(path, &memory, true));
+    REQUIRE(memory.cached_bytes == 0U && memory.kernel_reclaimable_bytes == 0U);
+    REQUIRE(memory.kernel_nonreclaimable_bytes == 0U && memory.page_tables_bytes == 0U);
+    REQUIRE(memory.hardware_corrupted_bytes == 0U);
+    /* Subtract shared bytes before summing, including the case in which
+     * the unadjusted sum would exceed UINT64_MAX. */
+    REQUIRE(write_fixture("meminfo-fields",
+        "MemAvailable: 1 kB\nCached: 18014398509481983 kB\n"
+        "SReclaimable: 2 kB\nShmem: 3 kB\n"));
+    REQUIRE(lsm_memory_accounting_read(path, &memory, true));
+    REQUIRE(memory.cached_bytes == UINT64_MAX - UINT64_C(2047));
+    REQUIRE(memory.kernel_reclaimable_bytes == 2048U);
+    REQUIRE(write_fixture("meminfo-fields",
+        "MemAvailable: 2 kB\nCached: 18014398509481983 kB\nSReclaimable: 2 kB\n"));
+    REQUIRE(!lsm_memory_accounting_read(path, &memory, true));
+    REQUIRE(memory.available_bytes == 1024U && memory.cached_bytes == UINT64_MAX - UINT64_C(2047));
+    REQUIRE(write_fixture("meminfo-fields", "MemAvailable: 18014398509481984 kB\n"));
+    REQUIRE(!lsm_memory_accounting_read(path, &memory, true));
+    REQUIRE(write_fixture("meminfo-fields",
+        "MemAvailable: 1 kB\nCached: 1 kB\nSReclaimable: 2 kB\nShmem: 5 kB\n"));
+    REQUIRE(lsm_memory_accounting_read(path, &memory, true));
+    REQUIRE(memory.cached_bytes == 0U && memory.kernel_reclaimable_bytes == 2048U);
+    return true;
+}
+
+static bool peripheral_protocol_contract(void)
+{
+    LsmHidppBatteryReading reading;
+    const uint8_t legacy[] = {73U, 20U, 0U};
+    REQUIRE(lsm_logitech_hidpp_parse_1000(legacy, sizeof(legacy), &reading));
+    REQUIRE(reading.exact_percent && approximately(reading.percent, 73.0));
+    REQUIRE(reading.next_percent_available && reading.next_percent == 20);
+    REQUIRE(strcmp(reading.status, "Discharging") == 0);
+    REQUIRE(!lsm_logitech_hidpp_parse_1000(legacy, 2U, &reading));
+    const uint8_t unified[] = {0U, 0x02U, 2U, 0U};
+    REQUIRE(lsm_logitech_hidpp_parse_1004(unified, sizeof(unified), &reading));
+    REQUIRE(!reading.exact_percent && isnan(reading.percent));
+    REQUIRE(strcmp(reading.level, "Low") == 0);
+    REQUIRE(strcmp(reading.status, "Discharging") == 0);
+    REQUIRE(!lsm_logitech_hidpp_parse_1004(unified, 3U, &reading));
+    const uint8_t full[] = {100U, 0x08U, 1U, 0U};
+    REQUIRE(lsm_logitech_hidpp_parse_1004(full, sizeof(full), &reading));
+    REQUIRE(reading.exact_percent && approximately(reading.percent, 100.0));
+    REQUIRE(strcmp(reading.status, "Full") == 0);
+    uint8_t report[20];
+    const uint8_t parameters[] = {0xabU, 0xcdU};
+    const uint8_t expected[20] = {0x11U, 0xffU, 0x07U, 0x2cU, 0xabU, 0xcdU};
+    REQUIRE(lsm_logitech_hidpp_format_request(7U, 0x20U, parameters,
+        sizeof(parameters), report, sizeof(report)) == sizeof(report));
+    REQUIRE(memcmp(report, expected, sizeof(expected)) == 0);
+    REQUIRE(lsm_logitech_hidpp_format_request(7U, 0x20U, parameters,
+        sizeof(parameters), report, sizeof(report) - 1U) == 0U);
+    return true;
+}
+
+static bool accelerator_contract(void)
+{
+    char directory[1024];
+    REQUIRE(path_for(directory, sizeof(directory), "accelerator"));
+    REQUIRE(mkdir(directory, 0700) == 0);
+    REQUIRE(write_fixture("accelerator/utilization_percent", "0\n"));
+    REQUIRE(write_fixture("accelerator/memory_used_bytes", "256\n"));
+    REQUIRE(write_fixture("accelerator/memory_total_bytes", "1024\n"));
+    REQUIRE(write_fixture("accelerator/temperature_millicelsius", "42500\n"));
+    REQUIRE(write_fixture("accelerator/power_uw", "2500000\n"));
+    REQUIRE(write_fixture("accelerator/clock_mhz", "800\n"));
+    LsmNpuInfo npu = {0};
+    REQUIRE(strlen(directory) < sizeof(npu.platform_identity));
+    memcpy(npu.platform_identity, directory, strlen(directory) + 1U);
+    LsmNpuTelemetry *source = lsm_npu_telemetry_create(&npu);
+    REQUIRE(source != NULL);
+    REQUIRE(lsm_npu_telemetry_refresh(source, &npu, 1.0));
+    REQUIRE(npu.utilization_available && approximately(npu.utilization_percent, 0.0));
+    REQUIRE(npu.memory_used_available && npu.memory_total_available);
+    REQUIRE(approximately(npu.memory_percent, 25.0));
+    REQUIRE(npu.temperature_available && approximately(npu.temperature_c, 42.5));
+    REQUIRE(npu.power_available && approximately(npu.power_watts, 2.5));
+    REQUIRE(npu.clock_available && approximately(npu.clock_mhz, 800.0));
+    REQUIRE(write_fixture("accelerator/utilization_percent", "invalid\n"));
+    REQUIRE(write_fixture("accelerator/memory_total_bytes", "0\n"));
+    REQUIRE(write_fixture("accelerator/temperature_millicelsius", "invalid\n"));
+    REQUIRE(lsm_npu_telemetry_refresh(source, &npu, 1.0));
+    REQUIRE(!npu.utilization_available && !npu.memory_total_available);
+    REQUIRE(!npu.temperature_available && isnan(npu.temperature_c));
+    REQUIRE(npu.memory_used_available && npu.clock_available && npu.power_available);
+    lsm_npu_telemetry_destroy(source);
+    REQUIRE(path_for(directory, sizeof(directory), "ivpu"));
+    REQUIRE(mkdir(directory, 0700) == 0);
+    REQUIRE(write_fixture("ivpu/npu_busy_time_us", "100000\n"));
+    memset(&npu, 0, sizeof(npu));
+    REQUIRE(strlen(directory) < sizeof(npu.platform_identity));
+    memcpy(npu.platform_identity, directory, strlen(directory) + 1U);
+    memcpy(npu.driver, "ivpu", sizeof("ivpu"));
+    source = lsm_npu_telemetry_create(&npu);
+    REQUIRE(source != NULL);
+    REQUIRE(!lsm_npu_telemetry_refresh(source, &npu, 1.0));
+    REQUIRE(write_fixture("ivpu/npu_busy_time_us", "600000\n"));
+    REQUIRE(lsm_npu_telemetry_refresh(source, &npu, 1.0));
+    REQUIRE(npu.utilization_available && approximately(npu.utilization_percent, 50.0));
+    REQUIRE(write_fixture("ivpu/npu_busy_time_us", "1\n"));
+    REQUIRE(!lsm_npu_telemetry_refresh(source, &npu, 1.0));
+    REQUIRE(!npu.utilization_available);
+    REQUIRE(write_fixture("ivpu/npu_busy_time_us", "250001\n"));
+    REQUIRE(lsm_npu_telemetry_refresh(source, &npu, 1.0));
+    REQUIRE(npu.utilization_available && approximately(npu.utilization_percent, 25.0));
+    lsm_npu_telemetry_destroy(source);
     return true;
 }
 
@@ -675,7 +806,10 @@ int main(int argc, char **argv)
         {"XDG startup round trip and write containment", startup_contract},
         {"thermal and GPU availability policy", capability_contract},
         {"SMBIOS exact memory inventory and every truncated prefix", memory_inventory_contract},
-        {"CPU hotplug baselines, missing event counters and overflow", cpu_topology_contract}
+        {"CPU hotplug baselines, missing event counters and overflow", cpu_topology_contract},
+        {"Memory detail refresh and exact overflow boundaries", memory_fields_contract},
+        {"HID++ battery response and request wire contracts", peripheral_protocol_contract},
+        {"Accelerator units, provider failures and counter recovery", accelerator_contract}
     };
     unsigned failures = 0U, executed = 0U;
     for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {

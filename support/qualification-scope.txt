@@ -11,5 +11,5 @@ Startup and application catalogue|OPEN
 Service and user-session isolated native operations|OPEN
 Full interactive GTK and Win32 page behaviour|OPEN
 Clock and calendar independent resources|OPEN
-Offline install, upgrade, removal and artifact integrity|OPEN
+Offline install, upgrade, removal and artifact integrity|QUALIFIED
 Native Linux/Windows and i386 portability|OPEN
