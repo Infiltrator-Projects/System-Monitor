@@ -985,10 +985,12 @@ static int compare_tree_depth(const void *left, const void *right)
  * If access or identity cannot be established, fail before modifying any
  * target. Like a POSIX process-tree snapshot, this is not a job-object
  * containment guarantee against processes spawned after the snapshot. */
-bool lsm_process_control_tree(LsmProcessId root_pid,
-                              LsmProcessInstanceId root_instance_id,
-                              LsmProcessControl action)
+static bool control_tree_attempt(LsmProcessId root_pid,
+                                 LsmProcessInstanceId root_instance_id,
+                                 LsmProcessControl action,
+                                 bool *retry_discovery)
 {
+    *retry_discovery = false;
     DWORD access = 0U, native = 0U;
     if (!control_access(action, &access) || !native_pid(root_pid, &native))
         return false;
@@ -998,8 +1000,24 @@ bool lsm_process_control_tree(LsmProcessId root_pid,
     }
     HANDLE root = open_control_process(root_pid, root_instance_id, access);
     if (!root) return false;
+    /* Process creation timestamps have finer resolution than the legacy
+     * wall clock. Resolve the precise clock dynamically for compatibility
+     * with older Windows versions. A coarse-clock mismatch must not allow
+     * a recycled PID to be controlled; retry only before any action. */
     FILETIME before;
-    GetSystemTimeAsFileTime(&before);
+    typedef VOID (WINAPI *LsmPreciseFileTime)(LPFILETIME);
+    HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+    FARPROC raw_clock = kernel32
+        ? GetProcAddress(kernel32, "GetSystemTimePreciseAsFileTime") : NULL;
+    if (raw_clock) {
+        LsmPreciseFileTime precise_clock;
+        _Static_assert(sizeof(precise_clock) == sizeof(raw_clock),
+                       "Windows native clock pointer representation");
+        memcpy(&precise_clock, &raw_clock, sizeof(precise_clock));
+        precise_clock(&before);
+    } else {
+        GetSystemTimeAsFileTime(&before);
+    }
     const uint64_t cutoff = filetime_value(before);
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0U);
     if (snapshot == INVALID_HANDLE_VALUE) return finish_control(root, false);
@@ -1055,6 +1073,7 @@ bool lsm_process_control_tree(LsmProcessId root_pid,
                     WaitForSingleObject(process, 0U) != WAIT_TIMEOUT) {
                     CloseHandle(process);
                     error = ERROR_RETRY;
+                    *retry_discovery = true;
                     break;
                 }
                 if (identity < parent->identity) {
@@ -1087,6 +1106,24 @@ bool lsm_process_control_tree(LsmProcessId root_pid,
     if (root) CloseHandle(root);
     SetLastError(error);
     return error == ERROR_SUCCESS;
+}
+
+bool lsm_process_control_tree(LsmProcessId root_pid,
+                              LsmProcessInstanceId root_instance_id,
+                              LsmProcessControl action)
+{
+    /* An unstable snapshot or coarse clock can cause transient discovery
+     * failure. Never repeat execution: a previous suspend or resume may
+     * already have changed a native suspend count. */
+    for (unsigned attempt = 0U; attempt < 4U; attempt++) {
+        bool retry = false;
+        if (control_tree_attempt(root_pid, root_instance_id, action, &retry))
+            return true;
+        if (!retry || attempt == 3U) return false;
+        Sleep(20U);
+    }
+    SetLastError(ERROR_RETRY);
+    return false;
 }
 
 bool lsm_process_control(LsmProcessId pid,

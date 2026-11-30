@@ -228,6 +228,7 @@ static bool graceful_close_contract(void)
 static HANDLE tree_job;
 static PROCESS_INFORMATION tree_root;
 static HANDLE tree_leaf;
+static HANDLE tree_leaf_thread;
 
 static DWORD find_native_child(DWORD parent)
 {
@@ -245,6 +246,26 @@ static DWORD find_native_child(DWORD parent)
     }
     CloseHandle(snapshot);
     return found;
+}
+
+static HANDLE open_native_thread(DWORD pid)
+{
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0U);
+    if (snapshot == INVALID_HANDLE_VALUE) return NULL;
+    THREADENTRY32 entry = {0};
+    entry.dwSize = (DWORD)sizeof(entry);
+    HANDLE thread = NULL;
+    for (BOOL have = Thread32First(snapshot, &entry); have;
+         have = Thread32Next(snapshot, &entry)) {
+        if (entry.th32OwnerProcessID != pid) continue;
+        thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION,
+                            FALSE, entry.th32ThreadID);
+        if (thread && GetProcessIdOfThread(thread) == pid) break;
+        if (thread) CloseHandle(thread);
+        thread = NULL;
+    }
+    CloseHandle(snapshot);
+    return thread;
 }
 
 static bool tree_contract(void)
@@ -276,8 +297,15 @@ static bool tree_contract(void)
         if (!leaf_pid) Sleep(20U);
     }
     REQUIRE(leaf_pid != 0U);
-    tree_leaf = OpenProcess(SYNCHRONIZE, FALSE, leaf_pid);
+    tree_leaf = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                            FALSE, leaf_pid);
     REQUIRE(tree_leaf != NULL);
+    const ULONGLONG thread_deadline = GetTickCount64() + 5000ULL;
+    while (!tree_leaf_thread && GetTickCount64() < thread_deadline) {
+        tree_leaf_thread = open_native_thread(leaf_pid);
+        if (!tree_leaf_thread) Sleep(10U);
+    }
+    REQUIRE(tree_leaf_thread != NULL);
     FILETIME creation, exit_time, kernel, user;
     REQUIRE(GetProcessTimes(tree_root.hProcess, &creation, &exit_time, &kernel, &user));
     const LsmProcessInstanceId identity =
@@ -291,11 +319,17 @@ static bool tree_contract(void)
     DWORD prior = SuspendThread(tree_root.hThread);
     REQUIRE(prior == 1U);
     REQUIRE(ResumeThread(tree_root.hThread) == 2U);
+    prior = SuspendThread(tree_leaf_thread);
+    REQUIRE(prior == 1U);
+    REQUIRE(ResumeThread(tree_leaf_thread) == 2U);
     REQUIRE(lsm_process_control_tree(tree_root.dwProcessId, identity,
                                      LSM_PROCESS_CONTROL_RESUME));
     prior = SuspendThread(tree_root.hThread);
     REQUIRE(prior == 0U);
     REQUIRE(ResumeThread(tree_root.hThread) == 1U);
+    prior = SuspendThread(tree_leaf_thread);
+    REQUIRE(prior == 0U);
+    REQUIRE(ResumeThread(tree_leaf_thread) == 1U);
     REQUIRE(lsm_process_control_tree(tree_root.dwProcessId, identity,
                                      LSM_PROCESS_CONTROL_FORCE_TERMINATE));
     REQUIRE(WaitForSingleObject(tree_root.hProcess, 5000U) == WAIT_OBJECT_0);
@@ -394,6 +428,7 @@ int main(int argc, char **argv)
         CloseHandle(tree_root.hProcess);
         CloseHandle(tree_root.hThread);
     }
+    if (tree_leaf_thread) CloseHandle(tree_leaf_thread);
     if (tree_leaf) CloseHandle(tree_leaf);
     const bool workers = worker_contract();
     printf("%s: repeated worker lifetime\n", workers ? "PASS" : "FAIL");
