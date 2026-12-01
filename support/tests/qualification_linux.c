@@ -29,6 +29,7 @@
 #include "startup_backend.h"
 #include "system_snapshot.h"
 #include "system_sources.h"
+#include "service_backend.h"
 
 #include <errno.h>
 #include <math.h>
@@ -1278,6 +1279,203 @@ static bool gui_contract(void)
     return true;
 }
 
+
+/* Independent D-Bus peer on a private bus. A message filter deliberately
+ * produces raw malformed reply signatures without GDBus introspection
+ * coercion. No calls can reach the host service manager. */
+typedef struct {
+    atomic_uint fault;
+    atomic_uint reloads;
+    atomic_uint actions;
+    atomic_bool bad_arguments;
+} ServiceFixture;
+
+static GDBusMessage *service_fixture_filter(GDBusConnection *connection,
+    GDBusMessage *message, gboolean incoming, gpointer user_data)
+{
+    if (!incoming || g_dbus_message_get_message_type(message) !=
+            G_DBUS_MESSAGE_TYPE_METHOD_CALL ||
+        g_strcmp0(g_dbus_message_get_interface(message),
+                  "org.freedesktop.systemd1.Manager") != 0) return message;
+    ServiceFixture *fixture = user_data;
+    const char *method = g_dbus_message_get_member(message);
+    const unsigned fault = atomic_load(&fixture->fault);
+    GVariant *body = NULL;
+    GDBusMessage *reply = NULL;
+    if (g_strcmp0(method, "ListUnits") == 0) {
+        if (fault == 1U) body = g_variant_new("(s)", "wrong signature");
+        else {
+            GVariantBuilder rows;
+            g_variant_builder_init(&rows, G_VARIANT_TYPE("a(ssssssouso)"));
+            g_variant_builder_add(&rows, "(ssssssouso)", "zeta.service",
+                "Zeta fixture", "loaded", "active", "running", "",
+                "/fixture/zeta", (guint32)0U, "", "/");
+            g_variant_builder_add(&rows, "(ssssssouso)", "ignored.socket",
+                "Socket", "loaded", "active", "listening", "",
+                "/fixture/socket", (guint32)0U, "", "/");
+            body = g_variant_new("(a(ssssssouso))", &rows);
+        }
+    } else if (g_strcmp0(method, "ListUnitFiles") == 0) {
+        if (fault == 2U) body = g_variant_new("(s)", "wrong signature");
+        else if (fault == 3U) reply = g_dbus_message_new_method_error_literal(
+            message, "org.freedesktop.DBus.Error.AccessDenied", "fixture denial");
+        else {
+            GVariantBuilder rows;
+            g_variant_builder_init(&rows, G_VARIANT_TYPE("a(ss)"));
+            g_variant_builder_add(&rows, "(ss)", "/fixture/zeta.service", "enabled");
+            g_variant_builder_add(&rows, "(ss)", "/fixture/alpha.service", "disabled");
+            body = g_variant_new("(a(ss))", &rows);
+        }
+    } else if (g_strcmp0(method, "Reload") == 0) {
+        atomic_fetch_add(&fixture->reloads, 1U);
+        if (fault == 6U) reply = g_dbus_message_new_method_error_literal(
+            message, "org.freedesktop.DBus.Error.AccessDenied", "reload denied");
+        else body = g_variant_new("()");
+    } else if (g_strcmp0(method, "StartUnit") == 0 ||
+               g_strcmp0(method, "StopUnit") == 0 ||
+               g_strcmp0(method, "RestartUnit") == 0) {
+        atomic_fetch_add(&fixture->actions, 1U);
+        GVariant *args = g_dbus_message_get_body(message);
+        if (!args || !g_variant_is_of_type(args, G_VARIANT_TYPE("(ss)")))
+            atomic_store(&fixture->bad_arguments, true);
+        else {
+            const char *name = NULL, *mode = NULL;
+            g_variant_get(args, "(&s&s)", &name, &mode);
+            if (strcmp(name, "zeta.service") || strcmp(mode, "replace"))
+                atomic_store(&fixture->bad_arguments, true);
+        }
+        if (fault == 4U) body = g_variant_new("(s)", "not an object path");
+        else if (fault == 5U) reply = g_dbus_message_new_method_error_literal(
+            message, "org.freedesktop.DBus.Error.AccessDenied", "action denied");
+        else body = g_variant_new("(o)", "/fixture/job");
+    } else if (g_strcmp0(method, "EnableUnitFiles") == 0 ||
+               g_strcmp0(method, "DisableUnitFiles") == 0) {
+        const bool enabling = strcmp(method, "EnableUnitFiles") == 0;
+        atomic_fetch_add(&fixture->actions, 1U);
+        GVariant *args = g_dbus_message_get_body(message);
+        GVariant *expected = g_variant_ref_sink(enabling
+            ? g_variant_new("(^asbb)", (const char *[]){"zeta.service", NULL}, FALSE, TRUE)
+            : g_variant_new("(^asb)", (const char *[]){"zeta.service", NULL}, FALSE));
+        if (!args || !g_variant_equal(args, expected))
+            atomic_store(&fixture->bad_arguments, true);
+        g_variant_unref(expected);
+        GVariantBuilder changes;
+        g_variant_builder_init(&changes, G_VARIANT_TYPE("a(sss)"));
+        body = enabling ? g_variant_new("(ba(sss))", TRUE, &changes)
+                        : g_variant_new("(a(sss))", &changes);
+    } else reply = g_dbus_message_new_method_error_literal(
+        message, "org.freedesktop.DBus.Error.UnknownMethod", "unexpected method");
+
+    if (!reply) {
+        reply = g_dbus_message_new_method_reply(message);
+        g_dbus_message_set_body(reply, body);
+    }
+    (void)g_dbus_connection_send_message(connection, reply,
+        G_DBUS_SEND_MESSAGE_FLAGS_NONE, NULL, NULL);
+    g_object_unref(reply);
+    g_object_unref(message);
+    return NULL;
+}
+
+static bool service_fixture_checks(GDBusConnection *client, ServiceFixture *fixture)
+{
+    LsmServiceEntry *entries = NULL;
+    size_t count = 0U;
+    GError *error = NULL;
+    REQUIRE(lsm_service_backend_collect_on_bus(client, &entries, &count, NULL, &error));
+    REQUIRE(error == NULL && entries != NULL && count == 2U);
+    REQUIRE(strcmp(entries[0].name, "alpha.service") == 0 &&
+            strcmp(entries[0].startup, "disabled") == 0);
+    REQUIRE(strcmp(entries[1].name, "zeta.service") == 0 &&
+            strcmp(entries[1].description, "Zeta fixture") == 0 &&
+            strcmp(entries[1].active, "active") == 0 &&
+            strcmp(entries[1].substate, "running") == 0 &&
+            strcmp(entries[1].startup, "enabled") == 0);
+    lsm_service_backend_free(entries);
+    for (unsigned fault = 1U; fault <= 3U; ++fault) {
+        atomic_store(&fixture->fault, fault);
+        entries = NULL;
+        count = 99U;
+        REQUIRE(!lsm_service_backend_collect_on_bus(client, &entries, &count, NULL, &error));
+        REQUIRE(error != NULL && entries == NULL && count == 0U);
+        g_clear_error(&error);
+    }
+    atomic_store(&fixture->fault, 0U);
+    const LsmServiceAction actions[] = {LSM_SERVICE_ACTION_START,
+        LSM_SERVICE_ACTION_STOP, LSM_SERVICE_ACTION_RESTART,
+        LSM_SERVICE_ACTION_ENABLE, LSM_SERVICE_ACTION_DISABLE};
+    for (size_t i = 0U; i < sizeof(actions) / sizeof(actions[0]); ++i)
+        REQUIRE(lsm_service_backend_action_on_bus(client, "zeta.service",
+                                                 actions[i], NULL, &error));
+    REQUIRE(error == NULL && atomic_load(&fixture->actions) == 5U &&
+            atomic_load(&fixture->reloads) == 2U &&
+            !atomic_load(&fixture->bad_arguments));
+    for (unsigned fault = 4U; fault <= 6U; ++fault) {
+        atomic_store(&fixture->fault, fault);
+        REQUIRE(!lsm_service_backend_action_on_bus(client, "zeta.service",
+            fault == 6U ? LSM_SERVICE_ACTION_ENABLE : LSM_SERVICE_ACTION_START,
+            NULL, &error));
+        REQUIRE(error != NULL);
+        g_clear_error(&error);
+    }
+    REQUIRE(atomic_load(&fixture->reloads) == 3U);
+    atomic_store(&fixture->fault, 0U);
+    GCancellable *cancel = g_cancellable_new();
+    g_cancellable_cancel(cancel);
+    entries = NULL;
+    count = 99U;
+    const bool collected = lsm_service_backend_collect_on_bus(
+        client, &entries, &count, cancel, &error);
+    g_object_unref(cancel);
+    REQUIRE(!collected && entries == NULL && count == 0U && error != NULL);
+    g_clear_error(&error);
+    return true;
+}
+
+static bool service_bus_contract(void)
+{
+    GTestDBus *bus = g_test_dbus_new(G_TEST_DBUS_NONE);
+    g_test_dbus_up(bus);
+    const char *address = g_test_dbus_get_bus_address(bus);
+    const GDBusConnectionFlags flags = G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT |
+        G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION;
+    GDBusConnection *server = g_dbus_connection_new_for_address_sync(
+        address, flags, NULL, NULL, NULL);
+    GDBusConnection *client = g_dbus_connection_new_for_address_sync(
+        address, flags, NULL, NULL, NULL);
+    ServiceFixture fixture = {0};
+    bool okay = false;
+    guint filter = 0U;
+    if (server && client) {
+        filter = g_dbus_connection_add_filter(server, service_fixture_filter,
+                                              &fixture, NULL);
+        GVariant *name = g_dbus_connection_call_sync(server,
+            "org.freedesktop.DBus", "/org/freedesktop/DBus",
+            "org.freedesktop.DBus", "RequestName",
+            g_variant_new("(su)", "org.freedesktop.systemd1", (guint32)0U),
+            G_VARIANT_TYPE("(u)"), G_DBUS_CALL_FLAGS_NONE, 5000, NULL, NULL);
+        if (name) {
+            guint32 result = 0U;
+            g_variant_get(name, "(u)", &result);
+            g_variant_unref(name);
+            if (result == 1U) okay = service_fixture_checks(client, &fixture);
+        }
+    }
+    if (client) {
+        (void)g_dbus_connection_close_sync(client, NULL, NULL);
+        g_object_unref(client);
+    }
+    if (server) {
+        if (filter) g_dbus_connection_remove_filter(server, filter);
+        (void)g_dbus_connection_close_sync(server, NULL, NULL);
+        g_object_unref(server);
+    }
+    g_test_dbus_down(bus);
+    g_object_unref(bus);
+    REQUIRE(okay);
+    return true;
+}
+
 typedef bool (*Contract)(void);
 
 int main(int argc, char **argv)
@@ -1313,7 +1511,8 @@ int main(int argc, char **argv)
         {"XDG application catalogue precedence, aliases and masking", application_catalog_contract},
         {"XDG startup desktop visibility, TryExec and precedence", startup_policy_contract},
         {"Recording import corruption and history atomic failure preservation", persistence_failure_contract},
-        {"Native network identity and bracketed sysfs byte-counter oracle", native_network_counter_contract}
+        {"Native network identity and bracketed sysfs byte-counter oracle", native_network_counter_contract},
+        {"Isolated native service D-Bus replies, actions, denial and cancellation", service_bus_contract}
     };
     unsigned failures = 0U, executed = 0U;
     for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {

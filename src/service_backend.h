@@ -66,6 +66,20 @@ bool lsm_service_backend_action(const char *name,
                                 GCancellable *cancellable,
                                 GError **error);
 
+/** Linux systemd transport boundary. The caller retains the connection;
+ * these operations use the same protocol and validation as the system-bus
+ * wrappers, allowing an independently owned bus without touching live units. */
+bool lsm_service_backend_collect_on_bus(GDBusConnection *bus,
+                                        LsmServiceEntry **out_entries,
+                                        size_t *out_count,
+                                        GCancellable *cancellable,
+                                        GError **error);
+bool lsm_service_backend_action_on_bus(GDBusConnection *bus,
+                                       const char *name,
+                                       LsmServiceAction action,
+                                       GCancellable *cancellable,
+                                       GError **error);
+
 /**
  * Interpret a backend startup-state string for presentation controls.
  *

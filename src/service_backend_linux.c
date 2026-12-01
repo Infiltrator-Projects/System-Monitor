@@ -22,7 +22,8 @@
 #include <string.h>
 
 static GVariant *manager_call_on_bus(GDBusConnection *bus, const char *method,
-                                     GVariant *parameters, int timeout_ms,
+                                     GVariant *parameters, const GVariantType *reply_type,
+                                     int timeout_ms,
                                      GCancellable *cancellable, GError **error)
 {
     if (!bus) return NULL;
@@ -33,7 +34,7 @@ static GVariant *manager_call_on_bus(GDBusConnection *bus, const char *method,
         "org.freedesktop.systemd1.Manager",
         method,
         parameters,
-        NULL,
+        reply_type,
         G_DBUS_CALL_FLAGS_NONE,
         timeout_ms,
         cancellable,
@@ -167,7 +168,8 @@ static LsmServiceEntry *collect_services(GDBusConnection *bus,
     }
 
     GVariant *units = manager_call_on_bus(
-        bus, "ListUnits", NULL, LSM_DBUS_QUERY_TIMEOUT_MS, cancellable, error);
+        bus, "ListUnits", NULL, G_VARIANT_TYPE("(a(ssssssouso))"),
+        LSM_DBUS_QUERY_TIMEOUT_MS, cancellable, error);
     if (!units) {
         g_hash_table_destroy(by_name);
         return NULL;
@@ -183,24 +185,23 @@ static LsmServiceEntry *collect_services(GDBusConnection *bus,
     }
     g_variant_unref(units);
 
-    GError *files_error = NULL;
     GVariant *files = manager_call_on_bus(
-        bus, "ListUnitFiles", NULL, LSM_DBUS_QUERY_TIMEOUT_MS, cancellable,
-        &files_error);
-    if (files) {
-        if (!merge_unit_files(
-                files, &entries, &count, &capacity, by_name)) {
-            g_variant_unref(files);
-            if (files_error) g_error_free(files_error);
-            g_hash_table_destroy(by_name);
-            free(entries);
-            g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(ENOMEM),
-                        "%s", "Unable to allocate the complete service inventory");
-            return NULL;
-        }
-        g_variant_unref(files);
+        bus, "ListUnitFiles", NULL, G_VARIANT_TYPE("(a(ss))"),
+        LSM_DBUS_QUERY_TIMEOUT_MS, cancellable, error);
+    if (!files) {
+        g_hash_table_destroy(by_name);
+        free(entries);
+        return NULL;
     }
-    if (files_error) g_error_free(files_error);
+    if (!merge_unit_files(files, &entries, &count, &capacity, by_name)) {
+        g_variant_unref(files);
+        g_hash_table_destroy(by_name);
+        free(entries);
+        g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(ENOMEM),
+                    "%s", "Unable to allocate the complete service inventory");
+        return NULL;
+    }
+    g_variant_unref(files);
     g_hash_table_destroy(by_name);
 
     if (count > 1U) qsort(entries, count, sizeof(*entries), service_compare);
@@ -208,23 +209,23 @@ static LsmServiceEntry *collect_services(GDBusConnection *bus,
     return entries;
 }
 
-bool lsm_service_backend_collect(LsmServiceEntry **out_entries,
-                                 size_t *out_count,
-                                 GCancellable *cancellable,
-                                 GError **error)
+bool lsm_service_backend_collect_on_bus(GDBusConnection *bus,
+                                        LsmServiceEntry **out_entries,
+                                        size_t *out_count,
+                                        GCancellable *cancellable,
+                                        GError **error)
 {
     if (!out_entries || !out_count) return false;
     *out_entries = NULL;
     *out_count = 0U;
-
-    GDBusConnection *bus =
-        g_bus_get_sync(G_BUS_TYPE_SYSTEM, cancellable, error);
-    if (!bus) return false;
-
+    if (!bus) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                            "No service-manager connection");
+        return false;
+    }
     GError *collect_error = NULL;
     LsmServiceEntry *entries =
         collect_services(bus, cancellable, out_count, &collect_error);
-    g_object_unref(bus);
     if (collect_error) {
         if (error) *error = collect_error;
         else g_error_free(collect_error);
@@ -237,6 +238,22 @@ bool lsm_service_backend_collect(LsmServiceEntry **out_entries,
     return true;
 }
 
+bool lsm_service_backend_collect(LsmServiceEntry **out_entries,
+                                 size_t *out_count,
+                                 GCancellable *cancellable,
+                                 GError **error)
+{
+    if (!out_entries || !out_count) return false;
+    *out_entries = NULL;
+    *out_count = 0U;
+    GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, cancellable, error);
+    if (!bus) return false;
+    const bool okay = lsm_service_backend_collect_on_bus(
+        bus, out_entries, out_count, cancellable, error);
+    g_object_unref(bus);
+    return okay;
+}
+
 bool lsm_service_backend_state_is_enabled(const char *state)
 {
     return state &&
@@ -245,14 +262,20 @@ bool lsm_service_backend_state_is_enabled(const char *state)
             strcmp(state, "alias") == 0);
 }
 
-bool lsm_service_backend_action(const char *name,
-                                LsmServiceAction action,
-                                GCancellable *cancellable,
-                                GError **error)
+bool lsm_service_backend_action_on_bus(GDBusConnection *bus,
+                                       const char *name,
+                                       LsmServiceAction action,
+                                       GCancellable *cancellable,
+                                       GError **error)
 {
-    if (!name || !name[0]) return false;
+    if (!bus || !name || !name[0]) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                            "Invalid service-manager request");
+        return false;
+    }
 
     const char *method = NULL;
+    const GVariantType *reply_type = G_VARIANT_TYPE("(o)");
     GVariant *parameters = NULL;
     bool reload_after = false;
     const char *units[] = {name, NULL};
@@ -272,11 +295,13 @@ bool lsm_service_backend_action(const char *name,
         break;
     case LSM_SERVICE_ACTION_ENABLE:
         method = "EnableUnitFiles";
+        reply_type = G_VARIANT_TYPE("(ba(sss))");
         parameters = g_variant_new("(^asbb)", units, FALSE, TRUE);
         reload_after = true;
         break;
     case LSM_SERVICE_ACTION_DISABLE:
         method = "DisableUnitFiles";
+        reply_type = G_VARIANT_TYPE("(a(sss))");
         parameters = g_variant_new("(^asb)", units, FALSE);
         reload_after = true;
         break;
@@ -285,33 +310,35 @@ bool lsm_service_backend_action(const char *name,
     }
 
     parameters = g_variant_ref_sink(parameters);
-    GDBusConnection *bus =
-        g_bus_get_sync(G_BUS_TYPE_SYSTEM, cancellable, error);
-    if (!bus) {
-        g_variant_unref(parameters);
-        return false;
-    }
-
     GVariant *reply = manager_call_on_bus(
-        bus, method, parameters, LSM_DBUS_ACTION_TIMEOUT_MS, cancellable, error);
+        bus, method, parameters, reply_type,
+        LSM_DBUS_ACTION_TIMEOUT_MS, cancellable, error);
     g_variant_unref(parameters);
-    if (!reply) {
-        g_object_unref(bus);
-        return false;
-    }
+    if (!reply) return false;
     g_variant_unref(reply);
 
     if (reload_after) {
         reply = manager_call_on_bus(
-            bus, "Reload", NULL, LSM_DBUS_ACTION_TIMEOUT_MS, cancellable, error);
-        if (!reply) {
-            g_object_unref(bus);
-            return false;
-        }
+            bus, "Reload", NULL, G_VARIANT_TYPE("()"),
+            LSM_DBUS_ACTION_TIMEOUT_MS, cancellable, error);
+        if (!reply) return false;
         g_variant_unref(reply);
     }
-    g_object_unref(bus);
     return true;
+}
+
+bool lsm_service_backend_action(const char *name,
+                                LsmServiceAction action,
+                                GCancellable *cancellable,
+                                GError **error)
+{
+    if (!name || !name[0]) return false;
+    GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, cancellable, error);
+    if (!bus) return false;
+    const bool okay = lsm_service_backend_action_on_bus(
+        bus, name, action, cancellable, error);
+    g_object_unref(bus);
+    return okay;
 }
 
 void lsm_service_backend_free(LsmServiceEntry *entries)
