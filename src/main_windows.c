@@ -23,6 +23,7 @@
 #include "windows_theme.h"
 #include "windows_volume_view.h"
 #include "windows_service_view.h"
+#include "windows_user_view.h"
 
 #include <infiltratr/core.h>
 #include <infiltratr/design.h>
@@ -76,6 +77,8 @@ typedef struct {
     HWND filesystem_list;
     HWND details_list;
     HWND services_list;
+    HWND users_list;
+    ULONGLONG users_refresh_after;
     ULONGLONG services_refresh_after;
     uint64_t filesystem_generation;
     HFONT body_font;
@@ -141,6 +144,49 @@ static LRESULT CALLBACK lsm_windows_window_proc(
 static LRESULT CALLBACK lsm_windows_about_proc(
     HWND window, UINT message, WPARAM wparam, LPARAM lparam);
 static void show_page(LsmWindowsUiState *state, LsmTabIndex page);
+/* The qualification runner may be a service with no signed-in user.
+ * Compare the actual session identity and station to independent WTS
+ * enumeration; never count a service session as an interactive user. */
+static bool qualify_users_page(LsmWindowsUiState *state)
+{
+    PWTS_SESSION_INFOW native = NULL;
+    DWORD count = 0U;
+    if (!WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0U, 1U, &native, &count) ||
+        !native || !count) {
+        if (native) WTSFreeMemory(native);
+        return false;
+    }
+    show_page(state, LSM_TAB_USERS);
+    const int displayed = ListView_GetItemCount(state->users_list);
+    bool okay = displayed > 0 && IsWindowVisible(state->users_list) &&
+                !IsWindowVisible(state->process_list);
+    size_t matches = 0U;
+    for (int row = 0; okay && row < displayed; ++row) {
+        wchar_t value[257] = L"";
+        LVITEMW item = {0};
+        item.pszText = value;
+        item.cchTextMax = 257;
+        if (!SendMessageW(state->users_list, LVM_GETITEMTEXTW,
+                           (WPARAM)row, (LPARAM)&item)) { okay = false; break; }
+        wchar_t *end = NULL;
+        const unsigned long id = wcstoul(value, &end, 10);
+        if (!end || *end) { okay = false; break; }
+        for (DWORD i = 0U; i < count; ++i) {
+            if (native[i].SessionId != id) continue;
+            item.iSubItem = 3;
+            (void)SendMessageW(state->users_list, LVM_GETITEMTEXTW,
+                               (WPARAM)row, (LPARAM)&item);
+            const wchar_t *station = native[i].pWinStationName
+                ? native[i].pWinStationName : L"";
+            if (wcscmp(station, value) == 0) ++matches;
+            break;
+        }
+    }
+    WTSFreeMemory(native);
+    show_page(state, LSM_TAB_PERFORMANCE);
+    return okay && matches > 0U && !IsWindowVisible(state->users_list);
+}
+
 /* Compare the actual visible Services page to the native SCM query for
  * a stable built-in service, with no mutation of host services. */
 static bool qualify_services_page(LsmWindowsUiState *state)
@@ -2161,6 +2207,15 @@ static void paint_window(LsmWindowsUiState *state, HDC target)
                   subtitle, state->body_font, state->theme.palette.summary,
                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
+    else if (state->active_page == LSM_TAB_USERS) {
+        RECT title = {content.left, content.top, content.right, content.top + 40};
+        RECT subtitle = {content.left, content.top + 40, content.right, content.top + 68};
+        draw_text(dc, L"Users", title, state->title_font, state->theme.palette.heading,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        draw_text(dc, L"Native Windows terminal sessions and available account identities",
+                  subtitle, state->body_font, state->theme.palette.summary,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
     else
         draw_placeholder_page(state, dc, content);
 
@@ -2172,7 +2227,7 @@ static void apply_process_list_theme(LsmWindowsUiState *state)
 {
     if (!state) return;
     const HWND lists[] = {state->process_list, state->filesystem_list,
-                          state->details_list, state->services_list};
+                          state->details_list, state->services_list, state->users_list};
     for (size_t i = 0U; i < sizeof(lists) / sizeof(lists[0]); ++i) {
         if (!lists[i]) continue;
         ListView_SetBkColor(lists[i], state->theme.palette.input);
@@ -2417,6 +2472,31 @@ static bool initialise_services_list(LsmWindowsUiState *state)
     return true;
 }
 
+static bool initialise_users_list(LsmWindowsUiState *state)
+{
+    state->users_list = CreateWindowExW(0U, WC_LISTVIEWW, L"",
+        WS_CHILD | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+        0, 0, 0, 0, state->window, NULL, state->instance, NULL);
+    if (!state->users_list) return false;
+    SendMessageW(state->users_list, WM_SETFONT, (WPARAM)state->body_font, TRUE);
+    SendMessageW(state->users_list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0,
+                 LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    static const wchar_t *const headings[] = {L"Session ID", L"User", L"Domain",
+        L"Station", L"Connection state"};
+    static const int widths[] = {110, 230, 200, 220, 150};
+    for (int i = 0; i < 5; ++i) {
+        LVCOLUMNW column = {0};
+        column.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+        column.pszText = (wchar_t *)headings[i];
+        column.cx = widths[i];
+        column.iSubItem = i;
+        if (SendMessageW(state->users_list, LVM_INSERTCOLUMNW,
+                         (WPARAM)i, (LPARAM)&column) < 0) return false;
+    }
+    apply_process_list_theme(state);
+    return true;
+}
+
 static bool create_children(LsmWindowsUiState *state)
 {
     if (!state || !state->window) return false;
@@ -2432,7 +2512,7 @@ static bool create_children(LsmWindowsUiState *state)
         (WPARAM)state->body_font, TRUE);
     initialise_process_list(state);
     return initialise_filesystem_list(state) && initialise_details_list(state) &&
-           initialise_services_list(state);
+           initialise_services_list(state) && initialise_users_list(state);
 }
 
 static void layout_process_list(LsmWindowsUiState *state)
@@ -2460,6 +2540,9 @@ static void layout_process_list(LsmWindowsUiState *state)
     if (state->services_list)
         MoveWindow(state->services_list, content.left, top,
                    content.right - content.left, content.bottom - top, TRUE);
+    if (state->users_list)
+        MoveWindow(state->users_list, content.left, top,
+                   content.right - content.left, content.bottom - top, TRUE);
 }
 
 static void update_process_visibility(LsmWindowsUiState *state)
@@ -2478,6 +2561,9 @@ static void update_process_visibility(LsmWindowsUiState *state)
     if (state->services_list)
         ShowWindow(state->services_list,
             state->active_page == LSM_TAB_SERVICES ? SW_SHOW : SW_HIDE);
+    if (state->users_list)
+        ShowWindow(state->users_list,
+            state->active_page == LSM_TAB_USERS ? SW_SHOW : SW_HIDE);
 }
 
 static void list_view_set_text(HWND list, int row, int column,
@@ -2571,6 +2657,58 @@ static void refresh_filesystems(LsmWindowsUiState *state)
     if (count == 0U) lstrcpyW(status, L"File Systems - no mapped physical volumes reported");
     else (void)swprintf(status, sizeof(status) / sizeof(status[0]),
         L"%zu unique native physical volumes", count);
+    set_status(state, status);
+}
+
+static void refresh_users(LsmWindowsUiState *state)
+{
+    if (!state || !state->users_list) return;
+    const ULONGLONG now = GetTickCount64();
+    if (now < state->users_refresh_after) return;
+    state->users_refresh_after = now + 5000ULL;
+    LsmWindowsSessionRow *rows = NULL;
+    size_t count = 0U;
+    if (!lsm_windows_sessions_collect(&rows, &count)) {
+        set_status(state, L"Users - native session inventory unavailable; previous rows retained");
+        return;
+    }
+    HWND list = state->users_list;
+    SendMessageW(list, WM_SETREDRAW, FALSE, 0);
+    (void)SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
+    bool okay = true;
+    size_t logged_in = 0U, unavailable = 0U;
+    for (size_t i = 0U; i < count; ++i) {
+        LsmWindowsSessionRow *row = &rows[i];
+        wchar_t id[32];
+        (void)swprintf(id, 32U, L"%lu", (unsigned long)row->id);
+        if (!row->username_available) ++unavailable;
+        else if (row->username[0]) ++logged_in;
+        const wchar_t *user = row->username_available
+            ? (row->username[0] ? row->username : L"No logged-in user") : L"N/A";
+        const wchar_t *domain = row->domain_available
+            ? (row->domain[0] ? row->domain : L"-") : L"N/A";
+        LVITEMW item = {0};
+        item.mask = LVIF_TEXT;
+        item.iItem = (int)i;
+        item.pszText = id;
+        if (SendMessageW(list, LVM_INSERTITEMW, 0, (LPARAM)&item) != (LRESULT)i ||
+            !set_filesystem_cell(list, (int)i, 1, (wchar_t *)user) ||
+            !set_filesystem_cell(list, (int)i, 2, (wchar_t *)domain) ||
+            !set_filesystem_cell(list, (int)i, 3, row->station) ||
+            !set_filesystem_cell(list, (int)i, 4, (wchar_t *)lsm_windows_session_state(row->state))) {
+            okay = false;
+            break;
+        }
+    }
+    free(rows);
+    if (!okay) (void)SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
+    SendMessageW(list, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(list, NULL, TRUE);
+    wchar_t status[160];
+    if (okay) (void)swprintf(status, 160U,
+        L"%zu sessions; %zu signed-in; %zu account identities unavailable",
+        count, logged_in, unavailable);
+    else lstrcpyW(status, L"Users - unable to display complete session inventory");
     set_status(state, status);
 }
 
@@ -3040,6 +3178,8 @@ static void refresh_active_page(LsmWindowsUiState *state)
         refresh_filesystems(state);
     } else if (state->active_page == LSM_TAB_SERVICES) {
         refresh_services(state);
+    } else if (state->active_page == LSM_TAB_USERS) {
+        refresh_users(state);
     }
     InvalidateRect(state->window, NULL, FALSE);
 }
@@ -3071,6 +3211,9 @@ static void show_page(LsmWindowsUiState *state, LsmTabIndex page)
         refresh_active_page(state);
     } else if (page == LSM_TAB_OVERVIEW) {
         set_status(state, L"Overview - starting native backends");
+        refresh_active_page(state);
+    } else if (page == LSM_TAB_USERS) {
+        state->users_refresh_after = 0U;
         refresh_active_page(state);
     } else if (page == LSM_TAB_SERVICES) {
         state->services_refresh_after = 0U;
@@ -3510,7 +3653,8 @@ static LRESULT CALLBACK lsm_windows_window_proc(
             if (header->hwndFrom == state->process_list ||
                 header->hwndFrom == state->filesystem_list ||
                 header->hwndFrom == state->details_list ||
-                header->hwndFrom == state->services_list) {
+                header->hwndFrom == state->services_list ||
+                header->hwndFrom == state->users_list) {
                 NMLVCUSTOMDRAW *custom = (NMLVCUSTOMDRAW *)lparam;
                 if (custom->nmcd.dwDrawStage == CDDS_PREPAINT)
                     return CDRF_NOTIFYITEMDRAW;
@@ -3538,6 +3682,8 @@ static LRESULT CALLBACK lsm_windows_window_proc(
             HWND services_header = state->services_list
                 ? ListView_GetHeader(state->services_list) : NULL;
             if (header->hwndFrom == services_header) list_header = services_header;
+            HWND users_header = state->users_list ? ListView_GetHeader(state->users_list) : NULL;
+            if (header->hwndFrom == users_header) list_header = users_header;
             if (header->hwndFrom == list_header) {
                 NMCUSTOMDRAW *custom = (NMCUSTOMDRAW *)lparam;
                 if (custom->dwDrawStage == CDDS_PREPAINT)
@@ -3925,7 +4071,9 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous_instance,
         lstrcmpA(command_line, "--details-qualification") == 0;
     const bool services_qualification = command_line &&
         lstrcmpA(command_line, "--services-qualification") == 0;
-    const bool startup_smoke = filesystem_qualification || details_qualification || services_qualification ||
+    const bool users_qualification = command_line &&
+        lstrcmpA(command_line, "--users-qualification") == 0;
+    const bool startup_smoke = filesystem_qualification || details_qualification || services_qualification || users_qualification ||
         (command_line && lstrcmpA(command_line, "--startup-smoke") == 0);
     if (startup_smoke)
         write_startup_smoke_status("entry\n");
@@ -4048,6 +4196,13 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous_instance,
         show_command == SW_HIDE ? SW_SHOWNORMAL : show_command);
     UpdateWindow(window);
 
+    if (users_qualification) {
+        const bool okay = qualify_users_page(state);
+        write_startup_smoke_status(okay ? "users_success\n" : "users_failed\n");
+        DestroyWindow(window);
+        if (!lsm_windows_process_runtime_abandoned(&state->process_runtime)) free(state);
+        return okay ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
     if (services_qualification) {
         const bool okay = qualify_services_page(state);
         write_startup_smoke_status(okay ? "services_success\n" : "services_failed\n");

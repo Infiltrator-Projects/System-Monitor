@@ -105,7 +105,7 @@ $warningArguments = @(
 )
 $includeArguments = @('-Isrc', '-Isrc/infiltratr-common/include')
 $backendLibraries = @(
-    '-lpsapi', '-ladvapi32', '-liphlpapi', '-lws2_32', '-lpdh', '-lpowrprof',
+    '-lpsapi', '-ladvapi32', '-lwtsapi32', '-liphlpapi', '-lws2_32', '-lpdh', '-lpowrprof',
     '-ldxgi', '-ldxguid', '-lsetupapi', '-luuid', '-luser32'
 )
 
@@ -194,6 +194,20 @@ try {
         throw "Windows Services qualification failed: exit=$($process.ExitCode), stage=$status"
     }
 
+    Remove-Item -LiteralPath $startupMarker -ErrorAction SilentlyContinue
+    $process = Start-Process -FilePath $releaseExecutable `
+        -WorkingDirectory $repositoryRoot -ArgumentList '--users-qualification' -PassThru
+    if (-not $process.WaitForExit(35000)) {
+        Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+        throw 'Windows Users qualification timed out.'
+    }
+    $status = if (Test-Path -LiteralPath $startupMarker) {
+        (Get-Content -LiteralPath $startupMarker -Raw).Trim()
+    } else { 'missing' }
+    if ($process.ExitCode -ne 0 -or $status -ne 'users_success') {
+        throw "Windows Users qualification failed: exit=$($process.ExitCode), stage=$status"
+    }
+
     $normal = Start-Process -FilePath $releaseExecutable `
         -WorkingDirectory $repositoryRoot -PassThru
     Start-Sleep -Seconds 5
@@ -222,6 +236,7 @@ $qualificationArguments = @(
     'src/windows_process_runtime.c',
     'src/windows_volume_view.c',
     'src/windows_service_view.c',
+    'src/windows_user_view.c',
     $commonLibrary
 ) + $backendLibraries + @(
     '-static-libgcc', '-o', $qualification

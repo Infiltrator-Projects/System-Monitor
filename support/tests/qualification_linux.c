@@ -32,6 +32,7 @@
 #include "system_snapshot.h"
 #include "system_sources.h"
 #include "service_backend.h"
+#include "user_backend.h"
 
 #include <errno.h>
 #include <math.h>
@@ -1434,11 +1435,191 @@ static bool service_fixture_checks(GDBusConnection *client, ServiceFixture *fixt
     return true;
 }
 
+/* The logind fixture uses the same isolated native bus as the service
+ * fixture. It cannot terminate any real desktop or login session. */
+typedef struct {
+    atomic_uint fault;
+    atomic_uint terminations;
+    atomic_bool bad_arguments;
+} UserFixture;
+
+static GDBusMessage *user_fixture_filter(GDBusConnection *connection,
+    GDBusMessage *message, gboolean incoming, gpointer user_data)
+{
+    if (!incoming || g_dbus_message_get_message_type(message) !=
+            G_DBUS_MESSAGE_TYPE_METHOD_CALL) return message;
+    const char *interface = g_dbus_message_get_interface(message);
+    const char *path = g_dbus_message_get_path(message);
+    const bool manager = g_strcmp0(interface, "org.freedesktop.login1.Manager") == 0 &&
+                         g_strcmp0(path, "/org/freedesktop/login1") == 0;
+    const bool properties = g_strcmp0(interface, "org.freedesktop.DBus.Properties") == 0 &&
+                            g_strcmp0(path, "/org/freedesktop/login1/session/fixture") == 0;
+    if (!manager && !properties) return message;
+    UserFixture *fixture = user_data;
+    const unsigned fault = atomic_load(&fixture->fault);
+    const char *method = g_dbus_message_get_member(message);
+    GVariant *body = NULL;
+    GDBusMessage *reply = NULL;
+    if (manager && g_strcmp0(method, "ListSessions") == 0) {
+        if (fault == 1U) body = g_variant_new("(s)", "wrong signature");
+        else {
+            GVariantBuilder rows;
+            g_variant_builder_init(&rows, G_VARIANT_TYPE("a(susso)"));
+            if (fault != 8U) {
+                g_variant_builder_add(&rows, "(susso)", "fixture", (guint32)424242U,
+                    "fixture-user", "seat0", "/org/freedesktop/login1/session/fixture");
+                if (fault == 2U)
+                    g_variant_builder_add(&rows, "(susso)", "fixture", (guint32)424242U,
+                        "other-user", "seat1", "/org/freedesktop/login1/session/other");
+            }
+            body = g_variant_new("(a(susso))", &rows);
+        }
+    } else if (properties && g_strcmp0(method, "GetAll") == 0) {
+        GVariant *args = g_dbus_message_get_body(message);
+        GVariant *expected = g_variant_ref_sink(g_variant_new("(s)", "org.freedesktop.login1.Session"));
+        if (!args || !g_variant_equal(args, expected))
+            atomic_store(&fixture->bad_arguments, true);
+        g_variant_unref(expected);
+        if (fault == 3U) body = g_variant_new("(s)", "wrong signature");
+        else if (fault == 4U) reply = g_dbus_message_new_method_error_literal(
+            message, "org.freedesktop.DBus.Error.AccessDenied", "properties denied");
+        else {
+            GVariantBuilder dict;
+            g_variant_builder_init(&dict, G_VARIANT_TYPE("a{sv}"));
+            g_variant_builder_add(&dict, "{sv}", "State", g_variant_new_string("active"));
+            g_variant_builder_add(&dict, "{sv}", "Type", g_variant_new_string("wayland"));
+            g_variant_builder_add(&dict, "{sv}", "Class", g_variant_new_string("user"));
+            g_variant_builder_add(&dict, "{sv}", "Remote",
+                fault == 5U ? g_variant_new_string("false") : g_variant_new_boolean(TRUE));
+            g_variant_builder_add(&dict, "{sv}", "RemoteHost", g_variant_new_string("fixture-host"));
+            g_variant_builder_add(&dict, "{sv}", "Leader", g_variant_new_uint32(12345U));
+            g_variant_builder_add(&dict, "{sv}", "Timestamp", g_variant_new_uint64(123456789U));
+            body = g_variant_new("(a{sv})", &dict);
+        }
+    } else if (manager && g_strcmp0(method, "TerminateSession") == 0) {
+        GVariant *args = g_dbus_message_get_body(message);
+        GVariant *expected = g_variant_ref_sink(g_variant_new("(s)", "fixture"));
+        if (!args || !g_variant_equal(args, expected))
+            atomic_store(&fixture->bad_arguments, true);
+        g_variant_unref(expected);
+        atomic_fetch_add(&fixture->terminations, 1U);
+        if (fault == 6U) body = g_variant_new("(s)", "wrong signature");
+        else if (fault == 7U) reply = g_dbus_message_new_method_error_literal(
+            message, "org.freedesktop.DBus.Error.AccessDenied", "termination denied");
+        else body = g_variant_new("()");
+    } else reply = g_dbus_message_new_method_error_literal(
+        message, "org.freedesktop.DBus.Error.UnknownMethod", "unexpected fixture call");
+
+    if (!reply) {
+        reply = g_dbus_message_new_method_reply(message);
+        g_dbus_message_set_body(reply, body);
+    }
+    (void)g_dbus_connection_send_message(connection, reply,
+        G_DBUS_SEND_MESSAGE_FLAGS_NONE, NULL, NULL);
+    g_object_unref(reply);
+    g_object_unref(message);
+    return NULL;
+}
+
+static bool user_fixture_checks(GDBusConnection *client, UserFixture *fixture)
+{
+    LsmUserSession *rows = NULL;
+    size_t count = 0U;
+    GError *error = NULL;
+    REQUIRE(lsm_user_backend_collect_on_bus(client, &rows, &count, NULL, &error));
+    REQUIRE(!error && rows && count == 1U);
+    REQUIRE(strcmp(rows[0].id, "fixture") == 0 &&
+            strcmp(rows[0].account_identity, "uid:424242") == 0 &&
+            strcmp(rows[0].username, "fixture-user") == 0 &&
+            strcmp(rows[0].state, "active") == 0 &&
+            strcmp(rows[0].type, "wayland") == 0 &&
+            strcmp(rows[0].remote_host, "fixture-host") == 0 &&
+            rows[0].remote && rows[0].leader == 12345U &&
+            rows[0].timestamp_usec == 123456789U);
+    lsm_user_backend_free(rows);
+    for (unsigned fault = 1U; fault <= 5U; ++fault) {
+        atomic_store(&fixture->fault, fault);
+        rows = NULL;
+        count = 99U;
+        REQUIRE(!lsm_user_backend_collect_on_bus(client, &rows, &count, NULL, &error));
+        REQUIRE(error && !rows && count == 0U);
+        g_clear_error(&error);
+    }
+    atomic_store(&fixture->fault, 8U);
+    REQUIRE(lsm_user_backend_collect_on_bus(client, &rows, &count, NULL, &error));
+    REQUIRE(!rows && count == 0U && !error);
+    atomic_store(&fixture->fault, 0U);
+    REQUIRE(lsm_user_backend_terminate_on_bus(client, "fixture", NULL, &error));
+    REQUIRE(!error);
+    for (unsigned fault = 6U; fault <= 7U; ++fault) {
+        atomic_store(&fixture->fault, fault);
+        REQUIRE(!lsm_user_backend_terminate_on_bus(client, "fixture", NULL, &error));
+        REQUIRE(error != NULL);
+        g_clear_error(&error);
+    }
+    atomic_store(&fixture->fault, 0U);
+    GCancellable *cancel = g_cancellable_new();
+    g_cancellable_cancel(cancel);
+    REQUIRE(!lsm_user_backend_collect_on_bus(client, &rows, &count, cancel, &error));
+    g_object_unref(cancel);
+    REQUIRE(error != NULL && !rows && count == 0U);
+    g_clear_error(&error);
+    REQUIRE(atomic_load(&fixture->terminations) == 3U &&
+            !atomic_load(&fixture->bad_arguments));
+    return true;
+}
+
+static bool user_bus_checks(GDBusConnection *server, GDBusConnection *client)
+{
+    UserFixture fixture = {0};
+    guint filter = g_dbus_connection_add_filter(server, user_fixture_filter, &fixture, NULL);
+    GVariant *name = g_dbus_connection_call_sync(server,
+        "org.freedesktop.DBus", "/org/freedesktop/DBus",
+        "org.freedesktop.DBus", "RequestName",
+        g_variant_new("(su)", "org.freedesktop.login1", (guint32)0U),
+        G_VARIANT_TYPE("(u)"), G_DBUS_CALL_FLAGS_NONE, 5000, NULL, NULL);
+    bool okay = false;
+    if (name) {
+        guint32 result = 0U;
+        g_variant_get(name, "(u)", &result);
+        g_variant_unref(name);
+        if (result == 1U) okay = user_fixture_checks(client, &fixture);
+    }
+    g_dbus_connection_remove_filter(server, filter);
+    return okay;
+}
+
 static bool service_bus_contract(void)
 {
-    GTestDBus *bus = g_test_dbus_new(G_TEST_DBUS_NONE);
-    g_test_dbus_up(bus);
-    const char *address = g_test_dbus_get_bus_address(bus);
+    /* Launch the disposable native message bus directly. GTestDBus starts
+     * a fork-only watcher, which inherits GIO worker allocations from this
+     * already multithreaded suite and has emitted LeakSanitizer reports at
+     * watcher exit. An exec'd daemon isolates its own memory and does not
+     * change the process-wide session-bus environment. Leak checking stays
+     * enabled for the qualification runner and every product call. */
+    GError *spawn_error = NULL;
+    GSubprocess *daemon = g_subprocess_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE,
+        &spawn_error, "dbus-daemon", "--session", "--nofork",
+        "--print-address=1", NULL);
+    if (!daemon) {
+        if (spawn_error) {
+            fprintf(stderr, "Private D-Bus startup: %s\n", spawn_error->message);
+            g_error_free(spawn_error);
+        }
+        return false;
+    }
+    GDataInputStream *output = g_data_input_stream_new(
+        g_subprocess_get_stdout_pipe(daemon));
+    gchar *address = g_data_input_stream_read_line(output, NULL, NULL, &spawn_error);
+    if (!address || !*address) {
+        if (spawn_error) g_error_free(spawn_error);
+        g_free(address);
+        g_object_unref(output);
+        g_subprocess_force_exit(daemon);
+        (void)g_subprocess_wait(daemon, NULL, NULL);
+        g_object_unref(daemon);
+        return false;
+    }
     const GDBusConnectionFlags flags = G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT |
         G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION;
     GDBusConnection *server = g_dbus_connection_new_for_address_sync(
@@ -1460,7 +1641,11 @@ static bool service_bus_contract(void)
             guint32 result = 0U;
             g_variant_get(name, "(u)", &result);
             g_variant_unref(name);
-            if (result == 1U) okay = service_fixture_checks(client, &fixture);
+            if (result == 1U) {
+                const bool service_okay = service_fixture_checks(client, &fixture);
+                const bool user_okay = user_bus_checks(server, client);
+                okay = service_okay && user_okay;
+            }
         }
     }
     if (client) {
@@ -1472,8 +1657,11 @@ static bool service_bus_contract(void)
         (void)g_dbus_connection_close_sync(server, NULL, NULL);
         g_object_unref(server);
     }
-    g_test_dbus_down(bus);
-    g_object_unref(bus);
+    g_free(address);
+    g_object_unref(output);
+    g_subprocess_force_exit(daemon);
+    (void)g_subprocess_wait(daemon, NULL, NULL);
+    g_object_unref(daemon);
     REQUIRE(okay);
     return true;
 }
@@ -1796,7 +1984,7 @@ int main(int argc, char **argv)
         {"XDG startup desktop visibility, TryExec and precedence", startup_policy_contract},
         {"Recording import corruption and history atomic failure preservation", persistence_failure_contract},
         {"Native network identity and bracketed sysfs byte-counter oracle", native_network_counter_contract},
-        {"Isolated native service D-Bus replies, actions, denial and cancellation", service_bus_contract},
+        {"Isolated native service and user-session D-Bus replies, actions, denial and cancellation", service_bus_contract},
         {"Exact CSV export, formula safety, native permissions and atomic failures", export_bytes_contract},
         {"Production history model reload, corrupt-row recovery and cumulative deltas", history_reload_contract},
         {"PSI duplicate extensions, malformed records and native counter bounds", pressure_contract}

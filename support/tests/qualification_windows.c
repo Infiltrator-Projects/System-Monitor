@@ -11,6 +11,7 @@
 #include "windows_process_runtime.h"
 #include "windows_volume_view.h"
 #include "windows_service_view.h"
+#include "windows_user_view.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -665,13 +666,86 @@ static bool service_action_contract(void)
         CloseServiceHandle(service);
         okay = deleted && okay;
         if (deleted) {
-            REQUIRE(!lsm_windows_service_action(name, LSM_WINDOWS_SERVICE_START, 1000U));
-            REQUIRE(GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST ||
-                    GetLastError() == ERROR_SERVICE_MARKED_FOR_DELETE);
+            /* DeleteService marks the object; SCM may keep it visible
+             * temporarily (including a disabled state) while handles and
+             * the stopped process are being retired. Reject every start
+             * after marking, then require independently observed removal
+             * and the exact final native error from the production path. */
+            const bool rejected = !lsm_windows_service_action(
+                name, LSM_WINDOWS_SERVICE_START, 1000U);
+            bool removed = false;
+            const ULONGLONG deadline = GetTickCount64() + 10000ULL;
+            do {
+                SC_HANDLE probe = OpenServiceW(manager, name, SERVICE_QUERY_STATUS);
+                if (!probe) {
+                    const DWORD failure = GetLastError();
+                    if (failure == ERROR_SERVICE_DOES_NOT_EXIST) {
+                        removed = true;
+                        break;
+                    }
+                    if (failure != ERROR_SERVICE_MARKED_FOR_DELETE) break;
+                } else {
+                    const bool stopped = fixture_service_state(probe, SERVICE_STOPPED, NULL);
+                    CloseServiceHandle(probe);
+                    if (!stopped) break;
+                }
+                Sleep(50U);
+            } while (GetTickCount64() < deadline);
+            const bool final_rejected = removed && !lsm_windows_service_action(
+                name, LSM_WINDOWS_SERVICE_START, 1000U) &&
+                GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST;
+            okay = rejected && removed && final_rejected && okay;
+            if (!okay) fprintf(stderr, "SCM deletion: rejected=%d removed=%d final_rejected=%d\n",
+                               rejected, removed, final_rejected);
         }
     }
     CloseServiceHandle(manager);
     REQUIRE(okay);
+    return true;
+}
+
+/* Native WTS enumeration is an independent oracle for the product rows.
+ * Compare a fresh account query for each stable matching native identity;
+ * service/listener sessions are not treated as logged-in accounts. */
+static bool session_inventory_contract(void)
+{
+    LsmWindowsSessionRow *rows = NULL;
+    size_t count = 0U;
+    REQUIRE(lsm_windows_sessions_collect(&rows, &count));
+    REQUIRE(rows != NULL && count > 0U);
+    PWTS_SESSION_INFOW native = NULL;
+    DWORD entries = 0U;
+    REQUIRE(WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0U, 1U,
+                                 &native, &entries));
+    REQUIRE(native != NULL && entries > 0U);
+    size_t matches = 0U, checked_accounts = 0U;
+    bool okay = true;
+    for (size_t i = 0U; i < count; ++i) {
+        if (i > 0U && rows[i - 1U].id >= rows[i].id) okay = false;
+        for (DWORD j = 0U; j < entries; ++j) {
+            if (native[j].SessionId != rows[i].id) continue;
+            const wchar_t *station = native[j].pWinStationName
+                ? native[j].pWinStationName : L"";
+            if (wcscmp(rows[i].station, station) != 0) { okay = false; break; }
+            ++matches;
+            LPWSTR user = NULL;
+            DWORD bytes = 0U;
+            if (WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, rows[i].id,
+                                            WTSUserName, &user, &bytes)) {
+                if (!rows[i].username_available ||
+                    wcscmp(rows[i].username, user && bytes ? user : L"") != 0)
+                    okay = false;
+                ++checked_accounts;
+            }
+            if (user) WTSFreeMemory(user);
+            break;
+        }
+    }
+    WTSFreeMemory(native);
+    free(rows);
+    REQUIRE(okay && matches > 0U && checked_accounts > 0U);
+    REQUIRE(wcscmp(lsm_windows_session_state(WTSActive), L"Active") == 0);
+    REQUIRE(wcscmp(lsm_windows_session_state(WTSDisconnected), L"Disconnected") == 0);
     return true;
 }
 
@@ -688,6 +762,8 @@ int main(int argc, char **argv)
     if (argc == 2 && strcmp(argv[1], "--disposable-tree") == 0)
         return disposable_tree_main();
     if (argc != 1) return EXIT_FAILURE;
+    const bool sessions = session_inventory_contract();
+    printf("%s: native WTS session identities and account availability\n", sessions ? "PASS" : "FAIL");
     const bool services = service_inventory_contract();
     printf("%s: native SCM inventory, service identity, state, PID and startup policy\n",
            services ? "PASS" : "FAIL");
@@ -738,7 +814,7 @@ int main(int argc, char **argv)
     if (tree_leaf) CloseHandle(tree_leaf);
     const bool workers = worker_contract();
     printf("%s: repeated worker lifetime\n", workers ? "PASS" : "FAIL");
-    puts("NOT QUALIFIED: Windows App History, Startup Apps, Users; Services permission and transition-failure recovery; Details full column/sort/filter parity; File Systems full mount parity and recovery.");
+    puts("NOT QUALIFIED: Windows App History, Startup Apps; Users live-session termination and lifetime; Services permission and transition-failure recovery; Details full column/sort/filter parity; File Systems full mount parity and recovery.");
     puts("NOT QUALIFIED: Windows efficiency failure recovery, I/O policy and full tree edge cases.");
-    return services && service_actions && volumes && telemetry && processes && graceful && tree && workers ? EXIT_SUCCESS : EXIT_FAILURE;
+    return sessions && services && service_actions && volumes && telemetry && processes && graceful && tree && workers ? EXIT_SUCCESS : EXIT_FAILURE;
 }

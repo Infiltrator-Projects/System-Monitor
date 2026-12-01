@@ -65,6 +65,34 @@ bool lsm_user_backend_terminate_session(const char *session_id,
                                         GError **error);
 
 /**
+ * Collect sessions over a caller-owned native logind D-Bus connection.
+ * @param [in] bus Connected D-Bus transport owned by the caller.
+ * @param [out] out_sessions Caller-owned result, NULL on failure or empty inventory.
+ * @param [out] out_count Number of records, zero on failure.
+ * @param [in] cancellable Optional cancellation token.
+ * @param [out] error Optional native or protocol failure detail.
+ * @return true only for a complete validated session inventory.
+ */
+bool lsm_user_backend_collect_on_bus(GDBusConnection *bus,
+                                     LsmUserSession **out_sessions,
+                                     size_t *out_count,
+                                     GCancellable *cancellable,
+                                     GError **error);
+
+/**
+ * Request session termination through a caller-owned native logind connection.
+ * @param [in] bus Connected D-Bus transport owned by the caller.
+ * @param [in] session_id Exact native session identifier.
+ * @param [in] cancellable Optional cancellation token.
+ * @param [out] error Optional native or protocol failure detail.
+ * @return true only after a correctly typed successful native reply.
+ */
+bool lsm_user_backend_terminate_on_bus(GDBusConnection *bus,
+                                       const char *session_id,
+                                       GCancellable *cancellable,
+                                       GError **error);
+
+/**
  * Release an inventory returned by lsm_user_backend_collect().
  *
  * @param [in,out] sessions Array to release, or NULL.
