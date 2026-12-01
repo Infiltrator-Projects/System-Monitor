@@ -791,14 +791,168 @@ bool lsm_process_set_nice(LsmProcessId pid,
     return unsupported_process_operation();
 }
 
+/* The Win7-compatible build resolves the documented Windows 10+ power
+ * policy ABI at runtime. ProcessPowerThrottling is information class 4;
+ * version 1 contains three ULONGs. No IO-priority change is implied. */
+typedef struct {
+    ULONG version;
+    ULONG control_mask;
+    ULONG state_mask;
+} LsmWindowsPowerPolicy;
+typedef BOOL (WINAPI *LsmWindowsProcessInformation)(HANDLE, int, LPVOID, DWORD);
+
+enum { LSM_POWER_THROTTLING_CLASS = 4, LSM_POWER_EXECUTION_SPEED = 1,
+       LSM_WINDOWS_EFFICIENCY_CAPACITY = 256 };
+
+typedef struct {
+    HANDLE process;
+    DWORD pid;
+    LsmProcessInstanceId instance;
+    DWORD priority;
+    LsmWindowsPowerPolicy power;
+    bool priority_changed;
+    bool power_changed;
+    bool active;
+} LsmWindowsEfficiencyRestore;
+
+static SRWLOCK efficiency_lock = SRWLOCK_INIT;
+static LsmWindowsEfficiencyRestore efficiency_states[LSM_WINDOWS_EFFICIENCY_CAPACITY];
+
+static LsmWindowsProcessInformation power_policy_function(const char *name)
+{
+    HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
+    FARPROC raw = kernel ? GetProcAddress(kernel, name) : NULL;
+    LsmWindowsProcessInformation function = NULL;
+    _Static_assert(sizeof(function) == sizeof(raw), "Win32 function pointer ABI");
+    if (raw) memcpy(&function, &raw, sizeof(function));
+    return function;
+}
+
+static void release_efficiency_state(LsmWindowsEfficiencyRestore *state)
+{
+    if (state->process) CloseHandle(state->process);
+    memset(state, 0, sizeof(*state));
+}
+
+static bool restore_efficiency_state(LsmWindowsEfficiencyRestore *state,
+                                     LsmWindowsProcessInformation set_policy)
+{
+    /* Keep outstanding restoration records on partial failure so a retry
+     * can restore the actual original policy, never a guessed default. */
+    if (state->power_changed) {
+        LsmWindowsPowerPolicy original = state->power;
+        if (!set_policy(state->process, LSM_POWER_THROTTLING_CLASS,
+                        &original, (DWORD)sizeof(original))) return false;
+        state->power_changed = false;
+    }
+    if (state->priority_changed) {
+        if (!SetPriorityClass(state->process, state->priority)) return false;
+        state->priority_changed = false;
+    }
+    release_efficiency_state(state);
+    return true;
+}
+
 bool lsm_process_set_efficiency(LsmProcessId pid,
                                 LsmProcessInstanceId instance_id,
                                 bool enabled)
 {
-    (void)pid;
-    (void)instance_id;
-    (void)enabled;
-    return unsupported_process_operation();
+    HANDLE process = open_control_process(pid, instance_id, PROCESS_SET_INFORMATION);
+    if (!process) return false;
+    const LsmWindowsProcessInformation get_policy =
+        power_policy_function("GetProcessInformation");
+    const LsmWindowsProcessInformation set_policy =
+        power_policy_function("SetProcessInformation");
+    if (!get_policy || !set_policy) {
+        SetLastError(ERROR_NOT_SUPPORTED);
+        return finish_control(process, false);
+    }
+
+    AcquireSRWLockExclusive(&efficiency_lock);
+    LsmWindowsEfficiencyRestore *state = NULL, *vacant = NULL;
+    for (size_t i = 0U; i < LSM_WINDOWS_EFFICIENCY_CAPACITY; ++i) {
+        LsmWindowsEfficiencyRestore *entry = &efficiency_states[i];
+        if (entry->process && WaitForSingleObject(entry->process, 0U) == WAIT_OBJECT_0)
+            release_efficiency_state(entry);
+        if (entry->process && entry->pid == (DWORD)pid &&
+            entry->instance == instance_id) state = entry;
+        if (!entry->process && !vacant) vacant = entry;
+    }
+
+    DWORD failure = ERROR_SUCCESS;
+    if (!enabled) {
+        if (!state) failure = ERROR_NOT_FOUND;
+        else {
+            state->active = false;
+            if (!restore_efficiency_state(state, set_policy)) failure = GetLastError();
+        }
+        goto done;
+    }
+    if (state) {
+        /* A repeated enable must not replace the original restore record. */
+        LsmWindowsPowerPolicy current = {1U, 0U, 0U};
+        if (!state->active) failure = ERROR_RETRY;
+        else if (!get_policy(process, LSM_POWER_THROTTLING_CLASS,
+                             &current, (DWORD)sizeof(current))) failure = GetLastError();
+        else if (GetPriorityClass(process) != IDLE_PRIORITY_CLASS ||
+                 !(current.control_mask & LSM_POWER_EXECUTION_SPEED) ||
+                 !(current.state_mask & LSM_POWER_EXECUTION_SPEED)) failure = ERROR_RETRY;
+        goto done;
+    }
+    if (!vacant) {
+        failure = ERROR_NOT_ENOUGH_MEMORY;
+        goto done;
+    }
+    const DWORD priority = GetPriorityClass(process);
+    if (!priority) {
+        failure = GetLastError();
+        goto done;
+    }
+    /* Restoring realtime priority can require an additional privilege. */
+    if (priority == REALTIME_PRIORITY_CLASS) {
+        failure = ERROR_ACCESS_DENIED;
+        goto done;
+    }
+    LsmWindowsPowerPolicy original = {1U, 0U, 0U};
+    if (!get_policy(process, LSM_POWER_THROTTLING_CLASS,
+                    &original, (DWORD)sizeof(original))) {
+        failure = GetLastError();
+        goto done;
+    }
+    state = vacant;
+    state->pid = (DWORD)pid;
+    state->instance = instance_id;
+    state->priority = priority;
+    state->power = original;
+    /* Transfer the verified handle to the restore record. */
+    state->process = process;
+    process = NULL;
+    if (priority != IDLE_PRIORITY_CLASS) {
+        if (!SetPriorityClass(state->process, IDLE_PRIORITY_CLASS)) {
+            failure = GetLastError();
+            release_efficiency_state(state);
+            goto done;
+        }
+        state->priority_changed = true;
+    }
+    LsmWindowsPowerPolicy target = original;
+    target.control_mask |= LSM_POWER_EXECUTION_SPEED;
+    target.state_mask = (original.state_mask & original.control_mask) |
+                         LSM_POWER_EXECUTION_SPEED;
+    if (!set_policy(state->process, LSM_POWER_THROTTLING_CLASS,
+                    &target, (DWORD)sizeof(target))) {
+        failure = GetLastError();
+        (void)restore_efficiency_state(state, set_policy);
+        goto done;
+    }
+    state->power_changed = true;
+    state->active = true;
+
+done:
+    ReleaseSRWLockExclusive(&efficiency_lock);
+    if (process) CloseHandle(process);
+    SetLastError(failure);
+    return failure == ERROR_SUCCESS;
 }
 
 /* The portable bool array has no processor-group coordinate. Fail closed

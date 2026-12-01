@@ -61,6 +61,61 @@ static bool telemetry_contract(void)
     return true;
 }
 
+/* Independent Win32 oracle: inspect the disposable child's actual native
+ * priority and power policy, not the backend's restoration bookkeeping. */
+typedef struct {
+    ULONG version;
+    ULONG control_mask;
+    ULONG state_mask;
+} NativePowerState;
+typedef BOOL (WINAPI *NativeProcessInformation)(HANDLE, int, LPVOID, DWORD);
+
+static bool efficiency_contract(LsmProcessId pid, LsmProcessInstanceId instance)
+{
+    HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
+    REQUIRE(kernel != NULL);
+    FARPROC raw_get = GetProcAddress(kernel, "GetProcessInformation");
+    FARPROC raw_set = GetProcAddress(kernel, "SetProcessInformation");
+    REQUIRE(raw_get && raw_set);
+    NativeProcessInformation query, apply;
+    _Static_assert(sizeof(query) == sizeof(raw_get), "Win32 function pointer ABI");
+    _Static_assert(sizeof(apply) == sizeof(raw_set), "Win32 function pointer ABI");
+    memcpy(&query, &raw_get, sizeof(query));
+    memcpy(&apply, &raw_set, sizeof(apply));
+    REQUIRE(SetPriorityClass(child.hProcess, ABOVE_NORMAL_PRIORITY_CLASS));
+    /* Exercise both an explicitly disabled execution-speed policy and
+     * system-managed policy; neither may be restored as an invented default. */
+    for (unsigned pass = 0U; pass < 2U; ++pass) {
+        NativePowerState seed = {1U, pass == 0U ? 1U : 0U, 0U};
+        REQUIRE(apply(child.hProcess, 4, &seed, (DWORD)sizeof(seed)));
+        NativePowerState before = {1U, 0U, 0U};
+        REQUIRE(query(child.hProcess, 4, &before, (DWORD)sizeof(before)));
+        REQUIRE(!lsm_process_set_efficiency(pid, instance, false));
+        REQUIRE(!lsm_process_set_efficiency(pid, instance + 1U, true));
+        REQUIRE(GetPriorityClass(child.hProcess) == ABOVE_NORMAL_PRIORITY_CLASS);
+        NativePowerState observed = {1U, 0U, 0U};
+        REQUIRE(query(child.hProcess, 4, &observed, (DWORD)sizeof(observed)));
+        REQUIRE(observed.control_mask == before.control_mask &&
+                observed.state_mask == before.state_mask);
+        REQUIRE(lsm_process_set_efficiency(pid, instance, true));
+        REQUIRE(lsm_process_set_efficiency(pid, instance, true));
+        REQUIRE(GetPriorityClass(child.hProcess) == IDLE_PRIORITY_CLASS);
+        REQUIRE(query(child.hProcess, 4, &observed, (DWORD)sizeof(observed)));
+        REQUIRE((observed.control_mask & 1U) && (observed.state_mask & 1U));
+        REQUIRE(!lsm_process_set_efficiency(pid, instance + 1U, false));
+        REQUIRE(GetPriorityClass(child.hProcess) == IDLE_PRIORITY_CLASS);
+        REQUIRE(lsm_process_set_efficiency(pid, instance, false));
+        REQUIRE(GetPriorityClass(child.hProcess) == ABOVE_NORMAL_PRIORITY_CLASS);
+        REQUIRE(query(child.hProcess, 4, &observed, (DWORD)sizeof(observed)));
+        REQUIRE(observed.control_mask == before.control_mask &&
+                observed.state_mask == before.state_mask);
+        REQUIRE(!lsm_process_set_efficiency(pid, instance, false));
+    }
+    REQUIRE(SetPriorityClass(child.hProcess, NORMAL_PRIORITY_CLASS));
+    puts("PASS: native reversible Windows priority and EcoQoS, stale identity and repeated activation");
+    return true;
+}
+
 static bool process_contract(void)
 {
     char executable[MAX_PATH], command[MAX_PATH + 50];
@@ -115,6 +170,7 @@ static bool process_contract(void)
     } else {
         puts("NOT QUALIFIED: multi-group affinity requires a group-aware contract.");
     }
+    REQUIRE(efficiency_contract(pid, instance));
     /* SuspendThread returns the previous native thread suspend count.
      * Immediately undo our observation's increment; the net state is intact. */
     REQUIRE(!lsm_process_control(pid, instance + 1U, LSM_PROCESS_CONTROL_SUSPEND));
@@ -433,6 +489,6 @@ int main(int argc, char **argv)
     const bool workers = worker_contract();
     printf("%s: repeated worker lifetime\n", workers ? "PASS" : "FAIL");
     puts("NOT QUALIFIED: Windows App History, Startup Apps, Users, Details, Services, File Systems.");
-    puts("NOT QUALIFIED: Windows reversible efficiency and full tree edge cases.");
+    puts("NOT QUALIFIED: Windows efficiency failure recovery, I/O policy and full tree edge cases.");
     return telemetry && processes && graceful && tree && workers ? EXIT_SUCCESS : EXIT_FAILURE;
 }

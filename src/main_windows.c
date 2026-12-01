@@ -2887,6 +2887,8 @@ static void windows_process_menu(LsmWindowsUiState *state, int row, POINT point)
         DestroyMenu(menu);
         return;
     }
+    AppendMenuW(menu, MF_STRING, 204U, L"Enable CPU efficiency mode");
+    AppendMenuW(menu, MF_STRING, 205U, L"Restore CPU efficiency policy");
     AppendMenuW(menu, MF_STRING, 202U, L"Suspend process");
     AppendMenuW(menu, MF_STRING, 203U, L"Resume process");
     AppendMenuW(menu, MF_STRING, 201U, L"Request application close");
@@ -2904,6 +2906,8 @@ static void windows_process_menu(LsmWindowsUiState *state, int row, POINT point)
     if (command >= 100U && command < 105U) {
         okay = lsm_process_set_priority(pid, instance_id,
             (LsmProcessPriority)(command - 100U));
+    } else if (command == 204U || command == 205U) {
+        okay = lsm_process_set_efficiency(pid, instance_id, command == 204U);
     } else if (command == 202U || command == 203U) {
         okay = lsm_process_control(pid, instance_id,
             command == 202U ? LSM_PROCESS_CONTROL_SUSPEND : LSM_PROCESS_CONTROL_RESUME);
