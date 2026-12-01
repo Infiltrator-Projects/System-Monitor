@@ -25,6 +25,7 @@
 #include "windows_service_view.h"
 #include "windows_user_view.h"
 #include "windows_startup_view.h"
+#include "windows_history_view.h"
 
 #include <infiltratr/core.h>
 #include <infiltratr/design.h>
@@ -47,6 +48,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include <time.h>
 
 #ifndef LSM_VERSION
 #error "LSM_VERSION must be supplied from support/VERSION by the Windows build"
@@ -80,6 +82,11 @@ typedef struct {
     HWND services_list;
     HWND users_list;
     HWND startup_list;
+    HWND app_history_list;
+    LsmWindowsHistory *app_history;
+    bool app_history_persistent;
+    bool app_history_save_failed;
+    ULONGLONG history_save_after;
     ULONGLONG startup_refresh_after;
     bool startup_inventory_current;
     ULONGLONG users_refresh_after;
@@ -2263,6 +2270,15 @@ static void paint_window(LsmWindowsUiState *state, HDC target)
                   subtitle, state->body_font, state->theme.palette.summary,
                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
+    else if (state->active_page == LSM_TAB_APP_HISTORY) {
+        RECT title = {content.left, content.top, content.right, content.top + 40};
+        RECT subtitle = {content.left, content.top + 40, content.right, content.top + 68};
+        draw_text(dc, L"App History", title, state->title_font, state->theme.palette.heading,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        draw_text(dc, L"Observed CPU time, I/O and peak memory by executable and account",
+                  subtitle, state->body_font, state->theme.palette.summary,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
     else
         draw_placeholder_page(state, dc, content);
 
@@ -2274,7 +2290,7 @@ static void apply_process_list_theme(LsmWindowsUiState *state)
 {
     if (!state) return;
     const HWND lists[] = {state->process_list, state->filesystem_list,
-                          state->details_list, state->services_list, state->users_list, state->startup_list};
+                          state->details_list, state->services_list, state->users_list, state->startup_list, state->app_history_list};
     for (size_t i = 0U; i < sizeof(lists) / sizeof(lists[0]); ++i) {
         if (!lists[i]) continue;
         ListView_SetBkColor(lists[i], state->theme.palette.input);
@@ -2568,6 +2584,35 @@ static bool initialise_startup_list(LsmWindowsUiState *state)
     return true;
 }
 
+static bool initialise_app_history_list(LsmWindowsUiState *state)
+{
+    state->app_history_list = CreateWindowExW(0U, WC_LISTVIEWW, L"",
+        WS_CHILD | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+        0, 0, 0, 0, state->window, NULL, state->instance, NULL);
+    if (!state->app_history_list) return false;
+    SendMessageW(state->app_history_list, WM_SETFONT, (WPARAM)state->body_font, TRUE);
+    SendMessageW(state->app_history_list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0,
+                 LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    static const wchar_t *const headings[] = {L"Application", L"User", L"CPU time (s)",
+        L"Active time (s)", L"I/O read (bytes)", L"I/O written (bytes)", L"Peak memory (bytes)",
+        L"Executable"};
+    static const int widths[] = {220, 150, 120, 125, 155, 155, 160, 480};
+    for (int i = 0; i < 8; ++i) {
+        LVCOLUMNW column = {0};
+        column.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+        column.pszText = (wchar_t *)headings[i];
+        column.cx = widths[i];
+        column.iSubItem = i;
+        if (SendMessageW(state->app_history_list, LVM_INSERTCOLUMNW,
+                         (WPARAM)i, (LPARAM)&column) < 0) return false;
+    }
+    state->app_history = state->startup_smoke ? NULL : lsm_windows_history_open_default();
+    state->app_history_persistent = state->app_history != NULL;
+    if (!state->app_history) state->app_history = lsm_windows_history_open(NULL);
+    apply_process_list_theme(state);
+    return state->app_history != NULL;
+}
+
 static bool create_children(LsmWindowsUiState *state)
 {
     if (!state || !state->window) return false;
@@ -2584,7 +2629,7 @@ static bool create_children(LsmWindowsUiState *state)
     initialise_process_list(state);
     return initialise_filesystem_list(state) && initialise_details_list(state) &&
            initialise_services_list(state) && initialise_users_list(state) &&
-           initialise_startup_list(state);
+           initialise_startup_list(state) && initialise_app_history_list(state);
 }
 
 static void layout_process_list(LsmWindowsUiState *state)
@@ -2618,6 +2663,9 @@ static void layout_process_list(LsmWindowsUiState *state)
     if (state->startup_list)
         MoveWindow(state->startup_list, content.left, top,
                    content.right - content.left, content.bottom - top, TRUE);
+    if (state->app_history_list)
+        MoveWindow(state->app_history_list, content.left, top,
+                   content.right - content.left, content.bottom - top, TRUE);
 }
 
 static void update_process_visibility(LsmWindowsUiState *state)
@@ -2642,6 +2690,9 @@ static void update_process_visibility(LsmWindowsUiState *state)
     if (state->startup_list)
         ShowWindow(state->startup_list,
             state->active_page == LSM_TAB_STARTUP ? SW_SHOW : SW_HIDE);
+    if (state->app_history_list)
+        ShowWindow(state->app_history_list,
+            state->active_page == LSM_TAB_APP_HISTORY ? SW_SHOW : SW_HIDE);
 }
 
 static void list_view_set_text(HWND list, int row, int column,
@@ -2916,6 +2967,20 @@ static void windows_service_menu(LsmWindowsUiState *state, int row, POINT point)
     refresh_services(state);
 }
 
+static void ingest_app_history(LsmWindowsUiState *state,
+                               const LsmProcessInfo *processes, size_t count)
+{
+    const time_t now = time(NULL);
+    if (!state->app_history || now < 0) return;
+    const ULONGLONG monotonic = GetTickCount64();
+    if (!lsm_windows_history_ingest(state->app_history, processes, count,
+                                    monotonic, (uint64_t)now)) return;
+    if (state->app_history_persistent && monotonic >= state->history_save_after) {
+        state->history_save_after = monotonic + 30000ULL;
+        state->app_history_save_failed = !lsm_windows_history_save(state->app_history);
+    }
+}
+
 static void refresh_processes(LsmWindowsUiState *state)
 {
     if (!state || !state->process_list) return;
@@ -2924,7 +2989,7 @@ static void refresh_processes(LsmWindowsUiState *state)
         return;
     }
 
-    lsm_windows_process_runtime_request(&state->process_runtime, LSM_PROCESS_SCAN_NONE);
+    lsm_windows_process_runtime_request(&state->process_runtime, LSM_PROCESS_SCAN_EXECUTABLE);
     LsmProcessInfo *processes = NULL;
     size_t count = 0U;
     if (!lsm_windows_process_runtime_take(&state->process_runtime, &processes, &count)) {
@@ -2933,6 +2998,7 @@ static void refresh_processes(LsmWindowsUiState *state)
         return;
     }
 
+    ingest_app_history(state, processes, count);
     const LsmProcessInfo *previous = state->processes;
     const size_t previous_count = state->process_count;
     bool same_structure = state->process_list_current && previous_count == count;
@@ -3121,6 +3187,7 @@ static void refresh_details(LsmWindowsUiState *state)
     size_t count = 0U;
     if (!lsm_windows_process_runtime_take(&state->process_runtime, &processes, &count))
         return;
+    ingest_app_history(state, processes, count);
     HWND list = state->details_list;
     LsmProcessId selected_pid = 0U;
     LsmProcessInstanceId selected_instance = 0U;
@@ -3168,16 +3235,56 @@ static void refresh_details(LsmWindowsUiState *state)
 static void refresh_overview_processes(LsmWindowsUiState *state)
 {
     if (!state || !lsm_windows_process_runtime_available(&state->process_runtime)) return;
-    lsm_windows_process_runtime_request(&state->process_runtime, LSM_PROCESS_SCAN_NONE);
+    lsm_windows_process_runtime_request(&state->process_runtime, LSM_PROCESS_SCAN_EXECUTABLE);
 
     LsmProcessInfo *processes = NULL;
     size_t count = 0U;
     if (!lsm_windows_process_runtime_take(&state->process_runtime, &processes, &count)) return;
+    ingest_app_history(state, processes, count);
 
     lsm_process_list_free(state->processes);
     state->processes = processes;
     state->process_count = count;
     state->process_list_current = false;
+}
+
+static void refresh_app_history(LsmWindowsUiState *state)
+{
+    size_t count = 0;
+    const LsmWindowsHistoryRow *rows = lsm_windows_history_rows(state->app_history, &count);
+    HWND list = state->app_history_list;
+    SendMessageW(list, WM_SETREDRAW, FALSE, 0);
+    (void)SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
+    bool okay = rows != NULL;
+    for (size_t i = 0; okay && i < count; ++i) {
+        wchar_t text[LSM_PATH_LEN];
+        text_to_wide(rows[i].name, text, LSM_PATH_LEN);
+        LVITEMW item = {0};
+        item.mask = LVIF_TEXT;
+        item.iItem = (int)i;
+        item.pszText = text;
+        okay = SendMessageW(list, LVM_INSERTITEMW, 0, (LPARAM)&item) == (LRESULT)i;
+        text_to_wide(rows[i].user, text, LSM_PATH_LEN);
+        okay = okay && set_filesystem_cell(list, (int)i, 1, text);
+        (void)swprintf(text, LSM_PATH_LEN, L"%.3f", (double)rows[i].cpu_ns / 1e9);
+        okay = okay && set_filesystem_cell(list, (int)i, 2, text);
+        (void)swprintf(text, LSM_PATH_LEN, L"%.3f", (double)rows[i].active_ms / 1000.0);
+        okay = okay && set_filesystem_cell(list, (int)i, 3, text) &&
+            detail_numeric_cell(list, (int)i, 4, true, rows[i].read_bytes) &&
+            detail_numeric_cell(list, (int)i, 5, true, rows[i].write_bytes) &&
+            detail_numeric_cell(list, (int)i, 6, true, rows[i].peak_rss);
+        text_to_wide(rows[i].executable, text, LSM_PATH_LEN);
+        okay = okay && set_filesystem_cell(list, (int)i, 7, text);
+    }
+    if (!okay) (void)SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
+    SendMessageW(list, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(list, NULL, TRUE);
+    if (!okay) set_status(state, L"App History - display unavailable");
+    else if (lsm_windows_history_limited(state->app_history))
+        set_status(state, L"App History - capacity reached; new identities not retained");
+    else if (!state->app_history_persistent || state->app_history_save_failed)
+        set_status(state, L"App History - persistence unavailable; observed in-memory history");
+    else set_status(state, L"App History - observed application resource usage");
 }
 
 static void set_performance_status(LsmWindowsUiState *state)
@@ -3281,6 +3388,10 @@ static void refresh_active_page(LsmWindowsUiState *state)
         lsm_monitor_platform_update(&state->monitor))
         (void)record_completed_monitor_sample(state);
 
+    initialise_process_backend(state);
+    if (state->active_page != LSM_TAB_PROCESSES && state->active_page != LSM_TAB_DETAILS)
+        refresh_overview_processes(state);
+
     if (state->active_page == LSM_TAB_PERFORMANCE) {
         if (state->monitor_ready)
             validate_performance_selection(state);
@@ -3292,9 +3403,9 @@ static void refresh_active_page(LsmWindowsUiState *state)
         initialise_process_backend(state);
         refresh_details(state);
     } else if (state->active_page == LSM_TAB_OVERVIEW) {
-        initialise_process_backend(state);
-        refresh_overview_processes(state);
         set_status(state, L"Overview - completed system samples");
+    } else if (state->active_page == LSM_TAB_APP_HISTORY) {
+        refresh_app_history(state);
     } else if (state->active_page == LSM_TAB_FILESYSTEMS) {
         refresh_filesystems(state);
     } else if (state->active_page == LSM_TAB_SERVICES) {
@@ -3334,6 +3445,8 @@ static void show_page(LsmWindowsUiState *state, LsmTabIndex page)
         refresh_active_page(state);
     } else if (page == LSM_TAB_OVERVIEW) {
         set_status(state, L"Overview - starting native backends");
+        refresh_active_page(state);
+    } else if (page == LSM_TAB_APP_HISTORY) {
         refresh_active_page(state);
     } else if (page == LSM_TAB_STARTUP) {
         state->startup_refresh_after = 0U;
@@ -3530,6 +3643,9 @@ static void destroy_state(LsmWindowsUiState *state)
     state->process_count = 0U;
 
     (void)process_worker_stopped;
+    if (state->app_history_persistent) (void)lsm_windows_history_save(state->app_history);
+    lsm_windows_history_close(state->app_history);
+    state->app_history = NULL;
     lsm_overview_history_destroy(state->overview_history);
     state->overview_history = NULL;
 
@@ -3781,7 +3897,8 @@ static LRESULT CALLBACK lsm_windows_window_proc(
                 header->hwndFrom == state->details_list ||
                 header->hwndFrom == state->services_list ||
                 header->hwndFrom == state->users_list ||
-                header->hwndFrom == state->startup_list) {
+                header->hwndFrom == state->startup_list ||
+                header->hwndFrom == state->app_history_list) {
                 NMLVCUSTOMDRAW *custom = (NMLVCUSTOMDRAW *)lparam;
                 if (custom->nmcd.dwDrawStage == CDDS_PREPAINT)
                     return CDRF_NOTIFYITEMDRAW;
@@ -3813,6 +3930,8 @@ static LRESULT CALLBACK lsm_windows_window_proc(
             if (header->hwndFrom == users_header) list_header = users_header;
             HWND startup_header = state->startup_list ? ListView_GetHeader(state->startup_list) : NULL;
             if (header->hwndFrom == startup_header) list_header = startup_header;
+            HWND history_header = state->app_history_list ? ListView_GetHeader(state->app_history_list) : NULL;
+            if (header->hwndFrom == history_header) list_header = history_header;
             if (header->hwndFrom == list_header) {
                 NMCUSTOMDRAW *custom = (NMCUSTOMDRAW *)lparam;
                 if (custom->dwDrawStage == CDDS_PREPAINT)
@@ -4190,6 +4309,45 @@ static bool qualify_details_page(LsmWindowsUiState *state)
     return false;
 }
 
+static bool qualify_app_history_page(LsmWindowsUiState *state)
+{
+    wchar_t expected[LSM_PATH_LEN];
+    DWORD size = LSM_PATH_LEN;
+    if (!QueryFullProcessImageNameW(GetCurrentProcess(), 0, expected, &size)) return false;
+    show_page(state, LSM_TAB_PERFORMANCE);
+    const ULONGLONG deadline = GetTickCount64() + 18000ULL;
+    bool found = false;
+    while (!found && GetTickCount64() < deadline) {
+        refresh_active_page(state);
+        size_t count = 0;
+        const LsmWindowsHistoryRow *rows = lsm_windows_history_rows(state->app_history, &count);
+        for (size_t i = 0; i < count; ++i) {
+            wchar_t actual[LSM_PATH_LEN];
+            text_to_wide(rows[i].executable, actual, LSM_PATH_LEN);
+            if (lstrcmpiW(actual, expected) == 0) found = true;
+        }
+        if (!found) Sleep(100U);
+    }
+    if (!found) return false;
+    show_page(state, LSM_TAB_APP_HISTORY);
+    if (!IsWindowVisible(state->app_history_list) ||
+        IsWindowVisible(state->process_list)) return false;
+    const int count = ListView_GetItemCount(state->app_history_list);
+    found = false;
+    for (int i = 0; i < count; ++i) {
+        wchar_t actual[LSM_PATH_LEN] = L"";
+        LVITEMW item = {0};
+        item.iSubItem = 7;
+        item.pszText = actual;
+        item.cchTextMax = LSM_PATH_LEN;
+        (void)SendMessageW(state->app_history_list, LVM_GETITEMTEXTW,
+                          (WPARAM)i, (LPARAM)&item);
+        if (lstrcmpiW(actual, expected) == 0) found = true;
+    }
+    show_page(state, LSM_TAB_PERFORMANCE);
+    return found && !IsWindowVisible(state->app_history_list);
+}
+
 int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous_instance,
                    LPSTR command_line, int show_command)
 {
@@ -4204,7 +4362,9 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous_instance,
         lstrcmpA(command_line, "--users-qualification") == 0;
     const bool startup_qualification = command_line &&
         lstrcmpA(command_line, "--startup-apps-qualification") == 0;
-    const bool startup_smoke = filesystem_qualification || details_qualification || services_qualification || users_qualification || startup_qualification ||
+    const bool history_qualification = command_line &&
+        lstrcmpA(command_line, "--app-history-qualification") == 0;
+    const bool startup_smoke = filesystem_qualification || details_qualification || services_qualification || users_qualification || startup_qualification || history_qualification ||
         (command_line && lstrcmpA(command_line, "--startup-smoke") == 0);
     if (startup_smoke)
         write_startup_smoke_status("entry\n");
@@ -4327,6 +4487,13 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous_instance,
         show_command == SW_HIDE ? SW_SHOWNORMAL : show_command);
     UpdateWindow(window);
 
+    if (history_qualification) {
+        const bool okay = qualify_app_history_page(state);
+        write_startup_smoke_status(okay ? "app_history_success\n" : "app_history_failed\n");
+        DestroyWindow(window);
+        if (!lsm_windows_process_runtime_abandoned(&state->process_runtime)) free(state);
+        return okay ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
     if (startup_qualification) {
         const bool okay = qualify_startup_page(state);
         write_startup_smoke_status(okay ? "startup_apps_success\n" : "startup_apps_failed\n");
@@ -4361,7 +4528,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous_instance,
         write_startup_smoke_status(okay ? "filesystems_success\n" :
                                            "filesystems_failed\n");
         DestroyWindow(window);
-        free(state);
+        if (!lsm_windows_process_runtime_abandoned(&state->process_runtime)) free(state);
         return okay ? EXIT_SUCCESS : EXIT_FAILURE;
     }
     if (startup_smoke) {

@@ -11,3 +11,4 @@ windows_volume_view.c
 windows_service_view.c
 windows_user_view.c
 windows_startup_view.c
+windows_history_view.c

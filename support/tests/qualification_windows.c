@@ -13,6 +13,7 @@
 #include "windows_service_view.h"
 #include "windows_user_view.h"
 #include "windows_startup_view.h"
+#include "windows_history_view.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -871,6 +872,156 @@ static bool startup_folder_contract(void)
     return true;
 }
 
+static bool app_history_contract(void)
+{
+    wchar_t root[MAX_PATH], path[MAX_PATH], lock[MAX_PATH + 8];
+    const DWORD length = GetTempPathW(MAX_PATH, root);
+    REQUIRE(length > 0 && length < MAX_PATH);
+    REQUIRE(GetTempFileNameW(root, L"hsm", 0, path) && DeleteFileW(path));
+    REQUIRE(swprintf(lock, MAX_PATH + 8, L"%ls.lock", path) > 0);
+    LsmWindowsHistory *history = lsm_windows_history_open(path);
+    REQUIRE(history && !lsm_windows_history_open(path));
+    LsmProcessInfo sample[2] = {0};
+    for (size_t i = 0; i < 2; ++i) {
+        sample[i].pid = 100 + i;
+        sample[i].instance_id = 50 + i;
+        strcpy(sample[i].account_identity, "S-1-5-21-fixture");
+        strcpy(sample[i].executable, "C:\\Fixture\\app.exe");
+        strcpy(sample[i].name, "app.exe");
+        strcpy(sample[i].user, "fixture");
+        sample[i].cpu_time_nanoseconds = 100;
+        sample[i].read_bytes = 200;
+        sample[i].write_bytes = 300;
+        sample[i].io_totals_available = true;
+        sample[i].rss_bytes = 4096;
+    }
+    REQUIRE(lsm_windows_history_ingest(history, sample, 2, 1000, 100));
+    size_t count = 0;
+    const LsmWindowsHistoryRow *rows = lsm_windows_history_rows(history, &count);
+    REQUIRE(rows && count == 1 && rows[0].cpu_ns == 0 && rows[0].peak_rss == 8192);
+    sample[0].cpu_time_nanoseconds += 700;
+    sample[1].cpu_time_nanoseconds += 300;
+    sample[0].read_bytes += 100;
+    sample[1].write_bytes += 50;
+    REQUIRE(lsm_windows_history_ingest(history, sample, 2, 2000, 101));
+    REQUIRE(rows[0].cpu_ns == 1000 && rows[0].read_bytes == 100 &&
+        rows[0].write_bytes == 50 && rows[0].active_ms == 1000);
+    sample[0].instance_id++;
+    sample[0].cpu_time_nanoseconds = 90000;
+    sample[1].io_totals_available = false;
+    sample[1].read_bytes = 0;
+    REQUIRE(lsm_windows_history_ingest(history, sample, 2, 3000, 102));
+    sample[1].io_totals_available = true;
+    sample[1].read_bytes = 90000;
+    REQUIRE(lsm_windows_history_ingest(history, sample, 2, 4000, 103));
+    REQUIRE(rows[0].cpu_ns == 1000 && rows[0].read_bytes == 100);
+    REQUIRE(lsm_windows_history_save(history));
+    wchar_t temporary[MAX_PATH + 8];
+    REQUIRE(swprintf(temporary, MAX_PATH + 8, L"%ls.tmp", path) > 0);
+    REQUIRE(CreateDirectoryW(temporary, NULL));
+    sample[0].cpu_time_nanoseconds += 7;
+    REQUIRE(lsm_windows_history_ingest(history, sample, 2, 4500, 104));
+    REQUIRE(!lsm_windows_history_save(history));
+    REQUIRE(RemoveDirectoryW(temporary));
+    lsm_windows_history_close(history);
+    history = lsm_windows_history_open(path);
+    REQUIRE(history);
+    rows = lsm_windows_history_rows(history, &count);
+    REQUIRE(rows && count == 1 && rows[0].cpu_ns == 1000 &&
+        rows[0].read_bytes == 100 && rows[0].write_bytes == 50 && rows[0].peak_rss == 8192);
+    REQUIRE(lsm_windows_history_ingest(history, sample, 2, 5000, 104));
+    REQUIRE(rows[0].cpu_ns == 1000 && rows[0].read_bytes == 100);
+    lsm_windows_history_close(history);
+    /* Corrupt the persisted payload independently and require rejection. */
+    HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, NULL);
+    REQUIRE(file != INVALID_HANDLE_VALUE);
+    REQUIRE(SetFilePointer(file, 24, NULL, FILE_BEGIN) == 24);
+    const unsigned char bad = 0xff;
+    DWORD wrote = 0;
+    REQUIRE(WriteFile(file, &bad, 1, &wrote, NULL) && wrote == 1 && CloseHandle(file));
+    REQUIRE(!lsm_windows_history_open(path));
+    REQUIRE(DeleteFileW(path) && DeleteFileW(lock));
+    return true;
+}
+
+static bool native_history_counters(uint64_t *cpu, IO_COUNTERS *io)
+{
+    FILETIME creation, exit_time, kernel, user;
+    if (!GetProcessTimes(GetCurrentProcess(), &creation, &exit_time, &kernel, &user) ||
+        !GetProcessIoCounters(GetCurrentProcess(), io)) return false;
+    *cpu = ((((uint64_t)kernel.dwHighDateTime << 32U) | kernel.dwLowDateTime) +
+        (((uint64_t)user.dwHighDateTime << 32U) | user.dwLowDateTime)) * 100U;
+    return true;
+}
+
+static bool native_history_sample(LsmProcessBackend *backend, LsmProcessInfo *sample)
+{
+    LsmProcessInfo *rows = NULL;
+    const size_t count = lsm_process_scan(backend, &rows, LSM_PROCESS_SCAN_EXECUTABLE);
+    bool found = false;
+    for (size_t i = 0; i < count; ++i) {
+        if (rows[i].pid != GetCurrentProcessId()) continue;
+        *sample = rows[i];
+        found = sample->instance_id && sample->account_identity[0] &&
+            sample->executable[0] && sample->io_totals_available;
+        break;
+    }
+    lsm_process_list_free(rows);
+    return found;
+}
+
+static bool native_app_history_contract(void)
+{
+    LsmWindowsHistory *history = lsm_windows_history_open(NULL);
+    LsmProcessBackend *backend = lsm_process_backend_create();
+    REQUIRE(history && backend);
+    uint64_t first_low = 0, first_high = 0, second_low = 0, second_high = 0;
+    IO_COUNTERS first_io_low, first_io_high, second_io_low, second_io_high;
+    LsmProcessInfo sample = {0};
+    REQUIRE(native_history_counters(&first_low, &first_io_low));
+    REQUIRE(native_history_sample(backend, &sample));
+    REQUIRE(native_history_counters(&first_high, &first_io_high));
+    REQUIRE(lsm_windows_history_ingest(history, &sample, 1, 1000, 100));
+    wchar_t directory[MAX_PATH], path[MAX_PATH];
+    const DWORD length = GetTempPathW(MAX_PATH, directory);
+    REQUIRE(length && length < MAX_PATH && GetTempFileNameW(directory, L"ioh", 0, path));
+    HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, NULL);
+    REQUIRE(file != INVALID_HANDLE_VALUE);
+    unsigned char data[65536];
+    memset(data, 0x5a, sizeof(data));
+    bool written = true;
+    for (unsigned i = 0; i < 16 && written; ++i) {
+        DWORD bytes = 0;
+        written = WriteFile(file, data, sizeof(data), &bytes, NULL) &&
+            bytes == sizeof(data);
+    }
+    written = FlushFileBuffers(file) && written;
+    written = CloseHandle(file) && written;
+    REQUIRE(DeleteFileW(path) && written);
+    const ULONGLONG until = GetTickCount64() + 250;
+    volatile uint64_t arithmetic = 1;
+    while (GetTickCount64() < until)
+        for (unsigned i = 0; i < 10000; ++i) arithmetic = arithmetic * 3U + i;
+    (void)arithmetic;
+    REQUIRE(native_history_counters(&second_low, &second_io_low));
+    REQUIRE(native_history_sample(backend, &sample));
+    REQUIRE(native_history_counters(&second_high, &second_io_high));
+    REQUIRE(lsm_windows_history_ingest(history, &sample, 1, 2000, 101));
+    size_t count = 0;
+    const LsmWindowsHistoryRow *rows = lsm_windows_history_rows(history, &count);
+    REQUIRE(rows && count == 1 && second_low > first_high);
+    REQUIRE(rows[0].cpu_ns >= second_low - first_high &&
+            rows[0].cpu_ns <= second_high - first_low);
+    REQUIRE(second_io_low.WriteTransferCount >= first_io_high.WriteTransferCount + 1048576U);
+    REQUIRE(rows[0].write_bytes >= second_io_low.WriteTransferCount - first_io_high.WriteTransferCount &&
+            rows[0].write_bytes <= second_io_high.WriteTransferCount - first_io_low.WriteTransferCount);
+    lsm_process_backend_destroy(backend);
+    lsm_windows_history_close(history);
+    return true;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--disposable-service") == 0)
@@ -884,6 +1035,10 @@ int main(int argc, char **argv)
     if (argc == 2 && strcmp(argv[1], "--disposable-tree") == 0)
         return disposable_tree_main();
     if (argc != 1) return EXIT_FAILURE;
+    const bool native_history = native_app_history_contract();
+    printf("%s: Windows history CPU and I/O workload against native counter brackets\n", native_history ? "PASS" : "FAIL");
+    const bool app_history = app_history_contract();
+    printf("%s: Windows observed application deltas, PID reuse, missing I/O and durable corruption rejection\n", app_history ? "PASS" : "FAIL");
     const bool startup_registry = startup_registry_contract();
     const bool startup_folder = startup_folder_contract();
     printf("%s: native startup registry string and Startup folder discovery\n",
@@ -940,7 +1095,7 @@ int main(int argc, char **argv)
     if (tree_leaf) CloseHandle(tree_leaf);
     const bool workers = worker_contract();
     printf("%s: repeated worker lifetime\n", workers ? "PASS" : "FAIL");
-    puts("NOT QUALIFIED: Windows App History; Startup Apps approval and reversible controls; Users live-session termination and lifetime; Services permission and transition-failure recovery; Details full column/sort/filter parity; File Systems full mount parity and recovery.");
+    puts("NOT QUALIFIED: Windows App History retention/recording and presentation parity; Startup Apps approval and reversible controls; Users live-session termination and lifetime; Services permission and transition-failure recovery; Details full column/sort/filter parity; File Systems full mount parity and recovery.");
     puts("NOT QUALIFIED: Windows efficiency failure recovery, I/O policy and full tree edge cases.");
-    return startup_registry && startup_folder && sessions && services && service_actions && volumes && telemetry && processes && graceful && tree && workers ? EXIT_SUCCESS : EXIT_FAILURE;
+    return app_history && native_history && startup_registry && startup_folder && sessions && services && service_actions && volumes && telemetry && processes && graceful && tree && workers ? EXIT_SUCCESS : EXIT_FAILURE;
 }

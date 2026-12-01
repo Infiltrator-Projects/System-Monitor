@@ -222,6 +222,20 @@ try {
         throw "Windows Startup Apps qualification failed: exit=$($process.ExitCode), stage=$status"
     }
 
+    Remove-Item -LiteralPath $startupMarker -ErrorAction SilentlyContinue
+    $process = Start-Process -FilePath $releaseExecutable `
+        -WorkingDirectory $repositoryRoot -ArgumentList '--app-history-qualification' -PassThru
+    if (-not $process.WaitForExit(35000)) {
+        Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+        throw 'Windows App History qualification timed out.'
+    }
+    $status = if (Test-Path -LiteralPath $startupMarker) {
+        (Get-Content -LiteralPath $startupMarker -Raw).Trim()
+    } else { 'missing' }
+    if ($process.ExitCode -ne 0 -or $status -ne 'app_history_success') {
+        throw "Windows App History qualification failed: exit=$($process.ExitCode), stage=$status"
+    }
+
     $normal = Start-Process -FilePath $releaseExecutable `
         -WorkingDirectory $repositoryRoot -PassThru
     Start-Sleep -Seconds 5
@@ -252,6 +266,7 @@ $qualificationArguments = @(
     'src/windows_service_view.c',
     'src/windows_user_view.c',
     'src/windows_startup_view.c',
+    'src/windows_history_view.c',
     $commonLibrary
 ) + $backendLibraries + @(
     '-static-libgcc', '-o', $qualification
