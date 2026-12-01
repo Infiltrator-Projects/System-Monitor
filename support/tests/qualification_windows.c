@@ -180,12 +180,25 @@ static bool process_contract(void)
     LsmProcessBackend *backend = lsm_process_backend_create();
     REQUIRE(backend != NULL);
     LsmProcessInfo *rows = NULL;
-    const size_t count = lsm_process_scan(backend, &rows, LSM_PROCESS_SCAN_HANDLE_COUNT);
+    const size_t count = lsm_process_scan(backend, &rows,
+        LSM_PROCESS_SCAN_HANDLE_COUNT | LSM_PROCESS_SCAN_EXECUTABLE);
     bool found = false;
-    for (size_t i = 0U; i < count; i++)
-        if (rows[i].pid == pid)
-            found = rows[i].instance_id == instance &&
-                rows[i].ppid == (LsmProcessId)GetCurrentProcessId();
+    WCHAR expected_path[LSM_PATH_LEN];
+    DWORD path_length = (DWORD)(sizeof(expected_path) / sizeof(expected_path[0]));
+    const bool path_available = QueryFullProcessImageNameW(
+        child.hProcess, 0U, expected_path, &path_length) != FALSE;
+    for (size_t i = 0U; i < count; i++) {
+        if (rows[i].pid != pid) continue;
+        WCHAR actual_path[LSM_PATH_LEN];
+        const int converted = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+            rows[i].executable, -1, actual_path,
+            (int)(sizeof(actual_path) / sizeof(actual_path[0])));
+        found = rows[i].instance_id == instance &&
+            rows[i].ppid == (LsmProcessId)GetCurrentProcessId() &&
+            rows[i].handle_count_available && rows[i].handle_count > 0U &&
+            path_available && converted > 0 &&
+            lstrcmpiW(actual_path, expected_path) == 0;
+    }
     lsm_process_list_free(rows);
     lsm_process_backend_destroy(backend);
     REQUIRE(found);
@@ -536,7 +549,7 @@ int main(int argc, char **argv)
     if (tree_leaf) CloseHandle(tree_leaf);
     const bool workers = worker_contract();
     printf("%s: repeated worker lifetime\n", workers ? "PASS" : "FAIL");
-    puts("NOT QUALIFIED: Windows App History, Startup Apps, Users, Details, Services; File Systems full mount parity and recovery.");
+    puts("NOT QUALIFIED: Windows App History, Startup Apps, Users, Services; Details full column/sort/filter parity; File Systems full mount parity and recovery.");
     puts("NOT QUALIFIED: Windows efficiency failure recovery, I/O policy and full tree edge cases.");
     return volumes && telemetry && processes && graceful && tree && workers ? EXIT_SUCCESS : EXIT_FAILURE;
 }

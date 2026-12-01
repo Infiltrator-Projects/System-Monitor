@@ -4,6 +4,7 @@ main.c
 main_windows.c
 windows_theme.c
 windows_process_runtime.c
+windows_volume_view.c
 pgo_training.c
 app.c
 app_page_registry.c

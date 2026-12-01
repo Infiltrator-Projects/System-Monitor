@@ -73,6 +73,7 @@ typedef struct {
     HWND window;
     HWND process_list;
     HWND filesystem_list;
+    HWND details_list;
     uint64_t filesystem_generation;
     HFONT body_font;
     HFONT body_bold_font;
@@ -2009,14 +2010,17 @@ static void draw_process_page_header(
         content.right, content.top + 40
     };
     draw_text(
-        dc, L"Processes", title, state->title_font,
+        dc, state->active_page == LSM_TAB_DETAILS ? L"Details" : L"Processes",
+        title, state->title_font,
         state->theme.palette.heading, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     RECT subtitle = {
         content.left, content.top + 40,
         content.right, content.top + 68
     };
     draw_text(
-        dc, L"Read-only native Windows process inventory",
+        dc, state->active_page == LSM_TAB_DETAILS
+            ? L"Native process identities, threads, handles, cumulative CPU and I/O"
+            : L"Native Windows process inventory and controls",
         subtitle, state->body_font,
         state->theme.palette.summary, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 }
@@ -2104,7 +2108,8 @@ static void paint_window(LsmWindowsUiState *state, HDC target)
     const RECT content = content_rect_for_client(state, width, height);
     if (state->active_page == LSM_TAB_PERFORMANCE)
         draw_performance_page(state, dc, content);
-    else if (state->active_page == LSM_TAB_PROCESSES)
+    else if (state->active_page == LSM_TAB_PROCESSES ||
+             state->active_page == LSM_TAB_DETAILS)
         draw_process_page_header(state, dc, content);
     else if (state->active_page == LSM_TAB_OVERVIEW)
         draw_overview_page(state, dc, content);
@@ -2120,7 +2125,8 @@ static void paint_window(LsmWindowsUiState *state, HDC target)
 static void apply_process_list_theme(LsmWindowsUiState *state)
 {
     if (!state) return;
-    const HWND lists[] = {state->process_list, state->filesystem_list};
+    const HWND lists[] = {state->process_list, state->filesystem_list,
+                          state->details_list};
     for (size_t i = 0U; i < sizeof(lists) / sizeof(lists[0]); ++i) {
         if (!lists[i]) continue;
         ListView_SetBkColor(lists[i], state->theme.palette.input);
@@ -2314,6 +2320,32 @@ static bool initialise_filesystem_list(LsmWindowsUiState *state)
     return true;
 }
 
+static bool initialise_details_list(LsmWindowsUiState *state)
+{
+    state->details_list = CreateWindowExW(0U, WC_LISTVIEWW, L"",
+        WS_CHILD | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+        0, 0, 0, 0, state->window, NULL, state->instance, NULL);
+    if (!state->details_list) return false;
+    SendMessageW(state->details_list, WM_SETFONT, (WPARAM)state->body_font, TRUE);
+    SendMessageW(state->details_list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0,
+                 LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    static const wchar_t *const headings[] = {L"Name", L"PID", L"Parent PID",
+        L"User", L"Threads", L"Handles", L"CPU time (ns)", L"Read bytes",
+        L"Write bytes", L"Executable"};
+    static const int widths[] = {240, 90, 90, 180, 90, 90, 170, 150, 150, 400};
+    for (int column_index = 0; column_index < 10; ++column_index) {
+        LVCOLUMNW column = {0};
+        column.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+        column.pszText = (wchar_t *)headings[column_index];
+        column.cx = widths[column_index];
+        column.iSubItem = column_index;
+        if (SendMessageW(state->details_list, LVM_INSERTCOLUMNW,
+                         (WPARAM)column_index, (LPARAM)&column) < 0) return false;
+    }
+    apply_process_list_theme(state);
+    return true;
+}
+
 static bool create_children(LsmWindowsUiState *state)
 {
     if (!state || !state->window) return false;
@@ -2328,7 +2360,7 @@ static bool create_children(LsmWindowsUiState *state)
         state->process_list, WM_SETFONT,
         (WPARAM)state->body_font, TRUE);
     initialise_process_list(state);
-    return initialise_filesystem_list(state);
+    return initialise_filesystem_list(state) && initialise_details_list(state);
 }
 
 static void layout_process_list(LsmWindowsUiState *state)
@@ -2350,6 +2382,9 @@ static void layout_process_list(LsmWindowsUiState *state)
     if (state->filesystem_list)
         MoveWindow(state->filesystem_list, content.left, top,
                    content.right - content.left, content.bottom - top, TRUE);
+    if (state->details_list)
+        MoveWindow(state->details_list, content.left, top,
+                   content.right - content.left, content.bottom - top, TRUE);
 }
 
 static void update_process_visibility(LsmWindowsUiState *state)
@@ -2362,6 +2397,9 @@ static void update_process_visibility(LsmWindowsUiState *state)
     if (state->filesystem_list)
         ShowWindow(state->filesystem_list,
             state->active_page == LSM_TAB_FILESYSTEMS ? SW_SHOW : SW_HIDE);
+    if (state->details_list)
+        ShowWindow(state->details_list,
+            state->active_page == LSM_TAB_DETAILS ? SW_SHOW : SW_HIDE);
 }
 
 static void list_view_set_text(HWND list, int row, int column,
@@ -2610,6 +2648,103 @@ static void refresh_processes(LsmWindowsUiState *state)
     set_status(state, status);
 }
 
+static bool detail_numeric_cell(HWND list, int row, int column,
+                                bool available, uint64_t value)
+{
+    wchar_t text[64];
+    if (!available) lstrcpyW(text, L"N/A");
+    else (void)swprintf(text, sizeof(text) / sizeof(text[0]), L"%llu",
+                       (unsigned long long)value);
+    return set_filesystem_cell(list, row, column, text);
+}
+
+static bool append_details_row(HWND list, int row, const LsmProcessInfo *process)
+{
+    wchar_t text[LSM_PATH_LEN];
+    text_to_wide(process->name, text, sizeof(text) / sizeof(text[0]));
+    if (!text[0]) lstrcpyW(text, L"N/A");
+    LVITEMW item = {0};
+    item.mask = LVIF_TEXT | LVIF_PARAM;
+    item.iItem = row;
+    item.lParam = (LPARAM)row;
+    item.pszText = text;
+    if (SendMessageW(list, LVM_INSERTITEMW, 0, (LPARAM)&item) != row) return false;
+    if (!detail_numeric_cell(list, row, 1, true, process->pid) ||
+        !detail_numeric_cell(list, row, 2, true, process->ppid)) return false;
+    text_to_wide(process->user, text, sizeof(text) / sizeof(text[0]));
+    if (!text[0]) lstrcpyW(text, L"N/A");
+    if (!set_filesystem_cell(list, row, 3, text) ||
+        !detail_numeric_cell(list, row, 4, true, process->threads) ||
+        !detail_numeric_cell(list, row, 5, process->handle_count_available,
+                             process->handle_count) ||
+        !detail_numeric_cell(list, row, 6, process->instance_id != 0U,
+                             process->cpu_time_nanoseconds) ||
+        !detail_numeric_cell(list, row, 7, process->io_totals_available,
+                             process->read_bytes) ||
+        !detail_numeric_cell(list, row, 8, process->io_totals_available,
+                             process->write_bytes)) return false;
+    text_to_wide(process->executable, text, sizeof(text) / sizeof(text[0]));
+    if (!text[0]) lstrcpyW(text, L"N/A");
+    return set_filesystem_cell(list, row, 9, text);
+}
+
+static void refresh_details(LsmWindowsUiState *state)
+{
+    if (!state || !state->details_list) return;
+    if (!lsm_windows_process_runtime_available(&state->process_runtime)) {
+        set_status(state, L"Details backend unavailable");
+        return;
+    }
+    lsm_windows_process_runtime_request(&state->process_runtime,
+        LSM_PROCESS_SCAN_EXECUTABLE | LSM_PROCESS_SCAN_HANDLE_COUNT);
+    LsmProcessInfo *processes = NULL;
+    size_t count = 0U;
+    if (!lsm_windows_process_runtime_take(&state->process_runtime, &processes, &count))
+        return;
+    HWND list = state->details_list;
+    LsmProcessId selected_pid = 0U;
+    LsmProcessInstanceId selected_instance = 0U;
+    if (state->process_list_current) {
+        const int selected = ListView_GetNextItem(list, -1, LVNI_SELECTED);
+        if (selected >= 0) {
+            LVITEMW item = {0};
+            item.mask = LVIF_PARAM;
+            item.iItem = selected;
+            if (SendMessageW(list, LVM_GETITEMW, 0, (LPARAM)&item) &&
+                item.lParam >= 0 && (size_t)item.lParam < state->process_count) {
+                selected_pid = state->processes[item.lParam].pid;
+                selected_instance = state->processes[item.lParam].instance_id;
+            }
+        }
+    }
+    SendMessageW(list, WM_SETREDRAW, FALSE, 0);
+    (void)SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
+    bool okay = count <= (size_t)INT_MAX;
+    for (size_t index = 0U; okay && index < count; ++index) {
+        okay = append_details_row(list, (int)index, &processes[index]);
+        if (okay && selected_instance != 0U &&
+            processes[index].pid == selected_pid &&
+            processes[index].instance_id == selected_instance)
+            ListView_SetItemState(list, (int)index, LVIS_SELECTED | LVIS_FOCUSED,
+                                 LVIS_SELECTED | LVIS_FOCUSED);
+    }
+    if (!okay) (void)SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
+    SendMessageW(list, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(list, NULL, TRUE);
+    lsm_process_list_free(state->processes);
+    state->processes = processes;
+    state->process_count = count;
+    state->process_list_current = okay;
+    if (!okay) {
+        set_status(state, L"Details - unable to display complete process inventory");
+        return;
+    }
+    wchar_t status[128];
+    (void)swprintf(status, sizeof(status) / sizeof(status[0]),
+                   L"%zu native process detail records", count);
+    set_status(state, status);
+}
+
 static void refresh_overview_processes(LsmWindowsUiState *state)
 {
     if (!state || !lsm_windows_process_runtime_available(&state->process_runtime)) return;
@@ -2733,6 +2868,9 @@ static void refresh_active_page(LsmWindowsUiState *state)
     } else if (state->active_page == LSM_TAB_PROCESSES) {
         initialise_process_backend(state);
         refresh_processes(state);
+    } else if (state->active_page == LSM_TAB_DETAILS) {
+        initialise_process_backend(state);
+        refresh_details(state);
     } else if (state->active_page == LSM_TAB_OVERVIEW) {
         initialise_process_backend(state);
         refresh_overview_processes(state);
@@ -2749,6 +2887,12 @@ static void show_page(LsmWindowsUiState *state, LsmTabIndex page)
         page >= LSM_TAB_COUNT)
         return;
 
+    if (state->active_page != page &&
+        (page == LSM_TAB_DETAILS || page == LSM_TAB_PROCESSES)) {
+        state->process_list_current = false;
+        HWND target = page == LSM_TAB_DETAILS ? state->details_list : state->process_list;
+        if (target) (void)SendMessageW(target, LVM_DELETEALLITEMS, 0, 0);
+    }
     state->active_page = page;
     update_process_visibility(state);
     layout_process_list(state);
@@ -2758,6 +2902,9 @@ static void show_page(LsmWindowsUiState *state, LsmTabIndex page)
         refresh_active_page(state);
     } else if (page == LSM_TAB_PROCESSES) {
         set_status(state, L"Processes - starting native backend");
+        refresh_active_page(state);
+    } else if (page == LSM_TAB_DETAILS) {
+        set_status(state, L"Details - starting native backend");
         refresh_active_page(state);
     } else if (page == LSM_TAB_OVERVIEW) {
         set_status(state, L"Overview - starting native backends");
@@ -2998,14 +3145,14 @@ static void apply_titlebar_theme(LsmWindowsUiState *state)
 
 /* Capture the selected instance before entering the nested menu/confirmation
  * message loop, which may deliver another asynchronous refresh. */
-static void windows_process_menu(LsmWindowsUiState *state, int row, POINT point)
+static void windows_process_menu(LsmWindowsUiState *state, HWND list,
+                                 int row, POINT point)
 {
-    if (!state || row < 0 || !state->process_list ||
-        !state->process_list_current) return;
+    if (!state || row < 0 || !list || !state->process_list_current) return;
     LVITEMW item = {0};
     item.mask = LVIF_PARAM;
     item.iItem = row;
-    if (!SendMessageW(state->process_list, LVM_GETITEMW, 0, (LPARAM)&item) ||
+    if (!SendMessageW(list, LVM_GETITEMW, 0, (LPARAM)&item) ||
         item.lParam < 0 || (size_t)item.lParam >= state->process_count)
         return;
     const LsmProcessInfo *process = &state->processes[(size_t)item.lParam];
@@ -3159,26 +3306,29 @@ static LRESULT CALLBACK lsm_windows_window_proc(
             return 0;
 
         case WM_CONTEXTMENU: {
-            if (!state || (HWND)wparam != state->process_list ||
-                state->active_page != LSM_TAB_PROCESSES) break;
+            if (!state || (state->active_page != LSM_TAB_PROCESSES &&
+                           state->active_page != LSM_TAB_DETAILS)) break;
+            HWND active_list = state->active_page == LSM_TAB_DETAILS
+                ? state->details_list : state->process_list;
+            if ((HWND)wparam != active_list || !active_list) break;
             POINT point = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
             int row = -1;
             if (point.x == -1 && point.y == -1) {
-                row = ListView_GetNextItem(state->process_list, -1, LVNI_SELECTED);
+                row = ListView_GetNextItem(active_list, -1, LVNI_SELECTED);
                 RECT bounds;
-                if (row >= 0 && ListView_GetItemRect(state->process_list, row,
+                if (row >= 0 && ListView_GetItemRect(active_list, row,
                                                     &bounds, LVIR_BOUNDS)) {
                     point.x = bounds.left;
                     point.y = bounds.bottom;
-                    ClientToScreen(state->process_list, &point);
+                    ClientToScreen(active_list, &point);
                 }
             } else {
                 LVHITTESTINFO hit = {0};
                 hit.pt = point;
-                ScreenToClient(state->process_list, &hit.pt);
-                row = ListView_HitTest(state->process_list, &hit);
+                ScreenToClient(active_list, &hit.pt);
+                row = ListView_HitTest(active_list, &hit);
             }
-            windows_process_menu(state, row, point);
+            windows_process_menu(state, active_list, row, point);
             return 0;
         }
 
@@ -3188,7 +3338,8 @@ static LRESULT CALLBACK lsm_windows_window_proc(
             if (!header || header->code != NM_CUSTOMDRAW) break;
 
             if (header->hwndFrom == state->process_list ||
-                header->hwndFrom == state->filesystem_list) {
+                header->hwndFrom == state->filesystem_list ||
+                header->hwndFrom == state->details_list) {
                 NMLVCUSTOMDRAW *custom = (NMLVCUSTOMDRAW *)lparam;
                 if (custom->nmcd.dwDrawStage == CDDS_PREPAINT)
                     return CDRF_NOTIFYITEMDRAW;
@@ -3209,6 +3360,10 @@ static LRESULT CALLBACK lsm_windows_window_proc(
                 ? ListView_GetHeader(state->filesystem_list) : NULL;
             if (header->hwndFrom == filesystem_header)
                 list_header = filesystem_header;
+            HWND details_header = state->details_list
+                ? ListView_GetHeader(state->details_list) : NULL;
+            if (header->hwndFrom == details_header)
+                list_header = details_header;
             if (header->hwndFrom == list_header) {
                 NMCUSTOMDRAW *custom = (NMCUSTOMDRAW *)lparam;
                 if (custom->dwDrawStage == CDDS_PREPAINT)
@@ -3524,13 +3679,77 @@ static bool qualify_filesystem_page(LsmWindowsUiState *state)
     return false;
 }
 
+/* Observe the actual Details tab and its own process identity, including
+ * the native Unicode image path rather than a synthetic process row. */
+static bool qualify_details_page(LsmWindowsUiState *state)
+{
+    wchar_t expected_path[LSM_PATH_LEN];
+    DWORD capacity = (DWORD)(sizeof(expected_path) / sizeof(expected_path[0]));
+    if (!QueryFullProcessImageNameW(GetCurrentProcess(), 0U, expected_path, &capacity))
+        return false;
+    FILETIME creation, exit_time, kernel, user;
+    if (!GetProcessTimes(GetCurrentProcess(), &creation, &exit_time, &kernel, &user))
+        return false;
+    const uint64_t instance = ((uint64_t)creation.dwHighDateTime << 32U) |
+                              creation.dwLowDateTime;
+    wchar_t pid_text[64];
+    (void)swprintf(pid_text, sizeof(pid_text) / sizeof(pid_text[0]), L"%lu",
+                   (unsigned long)GetCurrentProcessId());
+    show_page(state, LSM_TAB_DETAILS);
+    const ULONGLONG deadline = GetTickCount64() + 18000ULL;
+    while (GetTickCount64() < deadline) {
+        refresh_active_page(state);
+        if (!state->process_list_current) {
+            Sleep(100U);
+            continue;
+        }
+        const int count = ListView_GetItemCount(state->details_list);
+        for (int row = 0; row < count; ++row) {
+            wchar_t value[LSM_PATH_LEN] = L"";
+            LVITEMW item = {0};
+            item.iSubItem = 1;
+            item.pszText = value;
+            item.cchTextMax = (int)(sizeof(value) / sizeof(value[0]));
+            (void)SendMessageW(state->details_list, LVM_GETITEMTEXTW,
+                               (WPARAM)row, (LPARAM)&item);
+            if (lstrcmpW(value, pid_text) != 0) continue;
+            item.iSubItem = 9;
+            (void)SendMessageW(state->details_list, LVM_GETITEMTEXTW,
+                               (WPARAM)row, (LPARAM)&item);
+            if (lstrcmpW(value, L"N/A") == 0) continue;
+            if (lstrcmpiW(value, expected_path) != 0) return false;
+            item.iSubItem = 5;
+            (void)SendMessageW(state->details_list, LVM_GETITEMTEXTW,
+                               (WPARAM)row, (LPARAM)&item);
+            wchar_t *end = NULL;
+            const unsigned long handles = wcstoul(value, &end, 10);
+            if (handles == 0U || !end || *end) return false;
+            LVITEMW identity = {0};
+            identity.mask = LVIF_PARAM;
+            identity.iItem = row;
+            if (!SendMessageW(state->details_list, LVM_GETITEMW, 0, (LPARAM)&identity) ||
+                identity.lParam < 0 || (size_t)identity.lParam >= state->process_count ||
+                state->processes[identity.lParam].instance_id != instance ||
+                !IsWindowVisible(state->details_list) ||
+                IsWindowVisible(state->process_list)) return false;
+            show_page(state, LSM_TAB_PROCESSES);
+            return IsWindowVisible(state->process_list) != FALSE &&
+                   IsWindowVisible(state->details_list) == FALSE;
+        }
+        Sleep(100U);
+    }
+    return false;
+}
+
 int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous_instance,
                    LPSTR command_line, int show_command)
 {
     (void)previous_instance;
     const bool filesystem_qualification = command_line &&
         lstrcmpA(command_line, "--filesystems-qualification") == 0;
-    const bool startup_smoke = filesystem_qualification ||
+    const bool details_qualification = command_line &&
+        lstrcmpA(command_line, "--details-qualification") == 0;
+    const bool startup_smoke = filesystem_qualification || details_qualification ||
         (command_line && lstrcmpA(command_line, "--startup-smoke") == 0);
     if (startup_smoke)
         write_startup_smoke_status("entry\n");
@@ -3653,6 +3872,14 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous_instance,
         show_command == SW_HIDE ? SW_SHOWNORMAL : show_command);
     UpdateWindow(window);
 
+    if (details_qualification) {
+        const bool okay = qualify_details_page(state);
+        write_startup_smoke_status(okay ? "details_success\n" : "details_failed\n");
+        DestroyWindow(window);
+        if (!lsm_windows_process_runtime_abandoned(&state->process_runtime))
+            free(state);
+        return okay ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
     if (filesystem_qualification) {
         const bool okay = qualify_filesystem_page(state);
         write_startup_smoke_status(okay ? "filesystems_success\n" :

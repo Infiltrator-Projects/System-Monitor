@@ -386,10 +386,14 @@ static void populate_optional_process_fields(HANDLE process,
     if (!process || !info) return;
 
     if ((scan_flags & LSM_PROCESS_SCAN_EXECUTABLE) != 0U) {
-        DWORD length = (DWORD)sizeof(info->executable);
-        if (!QueryFullProcessImageNameA(
-                process, 0U, info->executable, &length))
-            info->executable[0] = '\0';
+        WCHAR path[LSM_PATH_LEN];
+        DWORD length = (DWORD)(sizeof(path) / sizeof(path[0]));
+        info->executable[0] = '\0';
+        if (QueryFullProcessImageNameW(process, 0U, path, &length) &&
+            length < sizeof(path) / sizeof(path[0])) {
+            path[length] = L'\0';
+            wide_to_utf8(path, info->executable, sizeof(info->executable));
+        }
     }
 
     if ((scan_flags & LSM_PROCESS_SCAN_HANDLE_COUNT) != 0U) {
