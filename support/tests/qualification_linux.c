@@ -1476,6 +1476,106 @@ static bool service_bus_contract(void)
     return true;
 }
 
+
+/* Independent exact byte oracle for the published CSV schema. Exercise
+ * spreadsheet safety, unavailable fields, selected identities, native mode
+ * preservation and failure-atomic replacement of an existing document. */
+static bool export_bytes_contract(void)
+{
+    LsmProcessInfo rows[3] = {0};
+    rows[0] = (LsmProcessInfo){
+        .pid = 42U, .ppid = 7U, .instance_id = 111U,
+        .name = "A,\"B\"", .user = "=SUM(1,2)", .state = "running",
+        .cpu_percent = 12.5, .cpu_time_nanoseconds = 123U,
+        .rss_bytes = 4096U, .threads = 3U,
+        .read_bytes_per_sec = 4.25, .write_bytes_per_sec = 5.5,
+        .io_rate_available = true, .gpu_available = true,
+        .gpu_percent = 6.75, .gpu_engine = "engine", .gpu_memory_bytes = 8192U,
+        .read_bytes = 100U, .write_bytes = 200U, .io_totals_available = true,
+        .handle_count = 8U, .handle_count_available = true,
+        .context_switches = 9U, .page_faults = 10U,
+        .priority = LSM_PROCESS_PRIORITY_ABOVE_NORMAL,
+        .executable = "/bin/a b", .command = "\t@formula \"x\"\ny"
+    };
+    rows[1] = (LsmProcessInfo){.pid = 43U, .instance_id = 222U,
+        .name = "Plain", .priority = LSM_PROCESS_PRIORITY_NORMAL,
+        .read_bytes_per_sec = NAN, .write_bytes_per_sec = NAN, .gpu_percent = NAN};
+    rows[2] = (LsmProcessInfo){.pid = 42U, .instance_id = 999U, .name = "stale"};
+    const LsmProcessId pids[] = {42U, 43U};
+    const LsmProcessInstanceId instances[] = {111U, 222U};
+    LsmProcessExportView view = {
+        .processes = rows, .process_count = 3U,
+        .selected_group_pids = pids, .selected_group_instance_ids = instances,
+        .selected_group_count = 2U
+    };
+    const char expected[] =
+        "Name,PID,Parent PID,User,Status,CPU (%),CPU time (ns),Memory (bytes),Threads,Read (bytes/s),Write (bytes/s),GPU (%),GPU engine,GPU memory (bytes),Read total (bytes),Write total (bytes),Handles,Context switches,Page faults,Priority,Executable,Command\n"
+        "\"A,\"\"B\"\"\",42,7,\"'=SUM(1,2)\",\"running\",12.500,123,4096,3,4.250,5.500,6.750,\"engine\",8192,100,200,8,9,10,\"Above normal\",\"/bin/a b\",\"' @formula \"\"x\"\"y\"\n"
+        "\"Plain\",43,0,\"\",\"\",0.000,0,0,0,,,,\"N/A\",0,,,,0,0,\"Normal\",\"\",\"\"\n";
+    char path[1024], error[256];
+    REQUIRE(path_for(path, sizeof(path), "qualification-export.csv"));
+    REQUIRE(write_fixture("qualification-export.csv", "previous document"));
+    REQUIRE(chmod(path, 0640) == 0);
+    REQUIRE(lsm_process_export_selection_count(&view) == 2U);
+    REQUIRE(lsm_process_export_write_view(&view, path, error, sizeof(error)));
+    REQUIRE(error[0] == '\0');
+    struct stat information;
+    REQUIRE(stat(path, &information) == 0 && (information.st_mode & 0777U) == 0640U);
+    char *contents = NULL;
+    gsize length = 0U;
+    REQUIRE(g_file_get_contents(path, &contents, &length, NULL));
+    const bool exact = length == sizeof(expected) - 1U &&
+        memcmp(contents, expected, sizeof(expected) - 1U) == 0;
+    g_free(contents);
+    REQUIRE(exact);
+
+    /* The second selected row fails after the first row was serialized.
+     * The previously published file must remain byte-for-byte unchanged. */
+    rows[1].cpu_percent = NAN;
+    REQUIRE(!lsm_process_export_write_view(&view, path, error, sizeof(error)));
+    REQUIRE(error[0] != '\0');
+    rows[1].cpu_percent = 0.0;
+    view.selected_group_instance_ids = NULL;
+    REQUIRE(!lsm_process_export_write_view(&view, path, error, sizeof(error)));
+    view.selected_group_instance_ids = instances;
+
+    char blocked[1024], denied_path[1024];
+    REQUIRE(path_for(blocked, sizeof(blocked), "export-denied"));
+    REQUIRE(path_for(denied_path, sizeof(denied_path), "export-denied/document.csv"));
+    REQUIRE(mkdir(blocked, 0700) == 0);
+    REQUIRE(write_fixture("export-denied/document.csv", "protected document"));
+    REQUIRE(chmod(blocked, 0500) == 0);
+    bool denied = false;
+    if (geteuid() != 0U) {
+        denied = !lsm_process_export_write_view(&view, denied_path, error, sizeof(error));
+    } else {
+        /* Root can bypass mode bits. Observe a real unprivileged child
+         * instead of silently skipping the permission-denial contract. */
+        const pid_t worker = fork();
+        if (worker == 0) {
+            if (setgid(65534U) != 0 || setuid(65534U) != 0) _exit(2);
+            _exit(!lsm_process_export_write_view(&view, denied_path,
+                                                error, sizeof(error)) ? 0 : 1);
+        }
+        int status = 0;
+        denied = worker > 0 && waitpid(worker, &status, 0) == worker &&
+                 WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    }
+    REQUIRE(chmod(blocked, 0700) == 0);
+    REQUIRE(denied);
+    REQUIRE(g_file_get_contents(denied_path, &contents, &length, NULL));
+    const bool protected_file = strcmp(contents, "protected document") == 0;
+    g_free(contents);
+    REQUIRE(protected_file);
+    REQUIRE(g_file_get_contents(path, &contents, &length, NULL));
+    const bool preserved = length == sizeof(expected) - 1U &&
+        memcmp(contents, expected, sizeof(expected) - 1U) == 0;
+    g_free(contents);
+    REQUIRE(preserved);
+    REQUIRE(stat(path, &information) == 0 && (information.st_mode & 0777U) == 0640U);
+    return true;
+}
+
 typedef bool (*Contract)(void);
 
 int main(int argc, char **argv)
@@ -1512,7 +1612,8 @@ int main(int argc, char **argv)
         {"XDG startup desktop visibility, TryExec and precedence", startup_policy_contract},
         {"Recording import corruption and history atomic failure preservation", persistence_failure_contract},
         {"Native network identity and bracketed sysfs byte-counter oracle", native_network_counter_contract},
-        {"Isolated native service D-Bus replies, actions, denial and cancellation", service_bus_contract}
+        {"Isolated native service D-Bus replies, actions, denial and cancellation", service_bus_contract},
+        {"Exact CSV export, formula safety, native permissions and atomic failures", export_bytes_contract}
     };
     unsigned failures = 0U, executed = 0U;
     for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
