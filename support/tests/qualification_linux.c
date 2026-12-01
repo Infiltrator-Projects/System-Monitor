@@ -2582,7 +2582,7 @@ static bool sustained_worker_contract(void)
 #else
     const uint64_t rss_budget = 64U * 1024U;
 #endif
-    printf("Worker resources: wall=%.3fs CPU=%.3fs RSS peak delta=%llu KiB fd peak=%u threads peak=%u final=%u\n",
+    printf("Worker resources: wall=%.3fs CPU=%.3fs RSS peak delta=%llu (1024-byte units) fd peak=%u threads peak=%u final=%u\n",
         wall, end.cpu_seconds - baseline.cpu_seconds,
         (unsigned long long)(peak.rss_kib - baseline.rss_kib),
         peak.descriptors, peak.threads, final.threads);
