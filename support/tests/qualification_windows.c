@@ -535,8 +535,143 @@ static bool service_inventory_contract(void)
     return true;
 }
 
+
+/* Register a uniquely named disposable service implemented by this native
+ * test executable. No installed host service is started, stopped or changed. */
+static SERVICE_STATUS_HANDLE fixture_status_handle;
+static HANDLE fixture_stop_event;
+static SERVICE_STATUS fixture_status;
+
+static DWORD WINAPI fixture_service_control(DWORD control, DWORD event_type,
+                                            LPVOID event_data, LPVOID context)
+{
+    (void)event_type;
+    (void)event_data;
+    (void)context;
+    if (control == SERVICE_CONTROL_STOP) {
+        SetEvent(fixture_stop_event);
+        return NO_ERROR;
+    }
+    return ERROR_CALL_NOT_IMPLEMENTED;
+}
+
+static void WINAPI fixture_service_main(DWORD argc, LPWSTR *argv)
+{
+    if (!argc || !argv || !argv[0]) return;
+    fixture_stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!fixture_stop_event) return;
+    fixture_status_handle = RegisterServiceCtrlHandlerExW(argv[0],
+        fixture_service_control, NULL);
+    if (fixture_status_handle) {
+        fixture_status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+        fixture_status.dwCurrentState = SERVICE_RUNNING;
+        fixture_status.dwControlsAccepted = SERVICE_ACCEPT_STOP;
+        SetServiceStatus(fixture_status_handle, &fixture_status);
+        (void)WaitForSingleObject(fixture_stop_event, 60000U);
+        fixture_status.dwCurrentState = SERVICE_STOPPED;
+        fixture_status.dwControlsAccepted = 0U;
+        SetServiceStatus(fixture_status_handle, &fixture_status);
+    }
+    CloseHandle(fixture_stop_event);
+}
+
+static int fixture_service_dispatch(void)
+{
+    SERVICE_TABLE_ENTRYW table[] = {
+        {L"SystemMonitorQualification", fixture_service_main}, {NULL, NULL}
+    };
+    return StartServiceCtrlDispatcherW(table) ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
+static bool fixture_service_state(SC_HANDLE service, DWORD expected,
+                                  DWORD *pid)
+{
+    SERVICE_STATUS_PROCESS status = {0};
+    DWORD needed = 0U;
+    if (!QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO,
+            (BYTE *)&status, (DWORD)sizeof(status), &needed)) return false;
+    if (pid) *pid = status.dwProcessId;
+    return status.dwCurrentState == expected;
+}
+
+static bool fixture_service_start_type(SC_HANDLE service, DWORD expected)
+{
+    DWORD needed = 0U;
+    (void)QueryServiceConfigW(service, NULL, 0U, &needed);
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || !needed) return false;
+    QUERY_SERVICE_CONFIGW *config = malloc(needed);
+    if (!config) return false;
+    const bool okay = QueryServiceConfigW(service, config, needed, &needed) &&
+                      config->dwStartType == expected;
+    free(config);
+    return okay;
+}
+
+static bool service_action_checks(SC_HANDLE service, const wchar_t *name)
+{
+    DWORD pid = 0U;
+    REQUIRE(fixture_service_state(service, SERVICE_STOPPED, NULL));
+    REQUIRE(fixture_service_start_type(service, SERVICE_DEMAND_START));
+    REQUIRE(lsm_windows_service_action(name, LSM_WINDOWS_SERVICE_START, 15000U));
+    REQUIRE(fixture_service_state(service, SERVICE_RUNNING, &pid) && pid != 0U);
+    REQUIRE(lsm_windows_service_action(name, LSM_WINDOWS_SERVICE_RESTART, 15000U));
+    REQUIRE(fixture_service_state(service, SERVICE_RUNNING, &pid) && pid != 0U);
+    REQUIRE(lsm_windows_service_action(name, LSM_WINDOWS_SERVICE_STOP, 15000U));
+    REQUIRE(fixture_service_state(service, SERVICE_STOPPED, NULL));
+    REQUIRE(lsm_windows_service_action(name, LSM_WINDOWS_SERVICE_AUTOMATIC, 15000U));
+    REQUIRE(fixture_service_start_type(service, SERVICE_AUTO_START));
+    REQUIRE(lsm_windows_service_action(name, LSM_WINDOWS_SERVICE_DISABLE, 15000U));
+    REQUIRE(fixture_service_start_type(service, SERVICE_DISABLED));
+    REQUIRE(!lsm_windows_service_action(name, LSM_WINDOWS_SERVICE_START, 15000U));
+    REQUIRE(GetLastError() == ERROR_SERVICE_DISABLED);
+    REQUIRE(fixture_service_state(service, SERVICE_STOPPED, NULL));
+    REQUIRE(lsm_windows_service_action(name, LSM_WINDOWS_SERVICE_MANUAL, 15000U));
+    REQUIRE(fixture_service_start_type(service, SERVICE_DEMAND_START));
+    REQUIRE(!lsm_windows_service_action(name, (LsmWindowsServiceAction)99, 15000U));
+    REQUIRE(GetLastError() == ERROR_INVALID_PARAMETER);
+    REQUIRE(fixture_service_start_type(service, SERVICE_DEMAND_START));
+    return true;
+}
+
+static bool service_action_contract(void)
+{
+    wchar_t name[128], executable[MAX_PATH], command[MAX_PATH + 80];
+    const DWORD length = GetModuleFileNameW(NULL, executable, MAX_PATH);
+    REQUIRE(length > 0U && length < MAX_PATH);
+    REQUIRE(swprintf(name, 128U, L"SystemMonitorQualification_%lu_%llu",
+        (unsigned long)GetCurrentProcessId(), (unsigned long long)GetTickCount64()) > 0);
+    REQUIRE(swprintf(command, MAX_PATH + 80U, L"\\\"%ls\\\" --disposable-service",
+                     executable) > 0);
+    SC_HANDLE manager = OpenSCManagerW(NULL, NULL,
+        SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE);
+    REQUIRE(manager != NULL);
+    SC_HANDLE service = CreateServiceW(manager, name, name,
+        SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG | SERVICE_STOP | DELETE,
+        SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL,
+        command, NULL, NULL, NULL, NULL, NULL);
+    bool okay = false;
+    if (service) {
+        okay = service_action_checks(service, name);
+        if (!fixture_service_state(service, SERVICE_STOPPED, NULL))
+            okay = lsm_windows_service_action(name, LSM_WINDOWS_SERVICE_STOP, 15000U) && okay;
+        const bool deleted = DeleteService(service) != FALSE;
+        CloseServiceHandle(service);
+        okay = deleted && okay;
+        if (deleted) {
+            REQUIRE(!lsm_windows_service_action(name, LSM_WINDOWS_SERVICE_START, 1000U));
+            REQUIRE(GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST ||
+                    GetLastError() == ERROR_SERVICE_MARKED_FOR_DELETE);
+        }
+    }
+    CloseServiceHandle(manager);
+    REQUIRE(okay);
+    return true;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "--disposable-service") == 0)
+        return fixture_service_dispatch();
     if (argc == 2 && strcmp(argv[1], "--disposable-child") == 0) {
         Sleep(30000U);
         return EXIT_SUCCESS;
@@ -549,6 +684,9 @@ int main(int argc, char **argv)
     const bool services = service_inventory_contract();
     printf("%s: native SCM inventory, service identity, state, PID and startup policy\n",
            services ? "PASS" : "FAIL");
+    const bool service_actions = service_action_contract();
+    printf("%s: native disposable SCM service start, stop, restart and startup configuration\n",
+           service_actions ? "PASS" : "FAIL");
     const bool volumes = volume_projection_contract();
     printf("%s: unique physical-volume projection and invalid snapshot rejection\n",
            volumes ? "PASS" : "FAIL");
@@ -593,7 +731,7 @@ int main(int argc, char **argv)
     if (tree_leaf) CloseHandle(tree_leaf);
     const bool workers = worker_contract();
     printf("%s: repeated worker lifetime\n", workers ? "PASS" : "FAIL");
-    puts("NOT QUALIFIED: Windows App History, Startup Apps, Users; Services native controls; Details full column/sort/filter parity; File Systems full mount parity and recovery.");
+    puts("NOT QUALIFIED: Windows App History, Startup Apps, Users; Services permission and transition-failure recovery; Details full column/sort/filter parity; File Systems full mount parity and recovery.");
     puts("NOT QUALIFIED: Windows efficiency failure recovery, I/O policy and full tree edge cases.");
-    return services && volumes && telemetry && processes && graceful && tree && workers ? EXIT_SUCCESS : EXIT_FAILURE;
+    return services && service_actions && volumes && telemetry && processes && graceful && tree && workers ? EXIT_SUCCESS : EXIT_FAILURE;
 }

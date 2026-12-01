@@ -45,4 +45,27 @@ const wchar_t *lsm_windows_service_state(DWORD state);
  * @return Static wide-character label.
  */
 const wchar_t *lsm_windows_service_start_type(DWORD start_type);
+
+/** Native service operations; no shell commands or privilege elevation. */
+typedef enum {
+    LSM_WINDOWS_SERVICE_START,
+    LSM_WINDOWS_SERVICE_STOP,
+    LSM_WINDOWS_SERVICE_RESTART,
+    LSM_WINDOWS_SERVICE_AUTOMATIC,
+    LSM_WINDOWS_SERVICE_MANUAL,
+    LSM_WINDOWS_SERVICE_DISABLE
+} LsmWindowsServiceAction;
+
+/**
+ * Execute a native service action with minimal SCM access rights.
+ * Start and stop wait for the requested stable state. Restart completes
+ * both transitions or returns the native failure; it is not atomic.
+ * @param [in] name Exact service key name, not display name.
+ * @param [in] action Requested operation.
+ * @param [in] timeout_ms Maximum time allowed for state transitions.
+ * @return true only when the requested operation completed successfully.
+ */
+bool lsm_windows_service_action(const wchar_t *name,
+                                LsmWindowsServiceAction action,
+                                DWORD timeout_ms);
 #endif

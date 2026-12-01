@@ -2618,6 +2618,45 @@ static void refresh_services(LsmWindowsUiState *state)
     set_status(state, status);
 }
 
+/* The selected SCM key is copied before showing the popup: a timer may
+ * refresh the list while the native menu runs its nested message loop. */
+static void windows_service_menu(LsmWindowsUiState *state, int row, POINT point)
+{
+    if (!state || row < 0 || !state->services_list) return;
+    wchar_t name[257] = L"";
+    LVITEMW item = {0};
+    item.pszText = name;
+    item.cchTextMax = 257;
+    if (!SendMessageW(state->services_list, LVM_GETITEMTEXTW,
+                       (WPARAM)row, (LPARAM)&item) || !name[0]) return;
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    static const wchar_t *const labels[] = {L"Start", L"Stop", L"Restart",
+        L"Set automatic startup", L"Set manual startup", L"Disable startup"};
+    for (unsigned i = 0U; i < 6U; ++i)
+        AppendMenuW(menu, MF_STRING, (UINT_PTR)(1U + i), labels[i]);
+    const UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+        point.x, point.y, 0, state->window, NULL);
+    DestroyMenu(menu);
+    if (command < 1U || command > 6U) return;
+    wchar_t prompt[600];
+    (void)swprintf(prompt, 600U, L"%ls: %ls?", labels[command - 1U], name);
+    if (MessageBoxW(state->window, prompt, L"System Monitor",
+                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
+    if (!lsm_windows_service_action(name,
+            (LsmWindowsServiceAction)(command - 1U), 10000U)) {
+        const DWORD error = GetLastError();
+        wchar_t detail[512] = L"";
+        if (!FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+                            NULL, error, 0U, detail, 512U, NULL))
+            (void)swprintf(detail, 512U, L"Native error %lu", (unsigned long)error);
+        MessageBoxW(state->window, detail, L"Service operation failed",
+                    MB_OK | MB_ICONERROR);
+    }
+    state->services_refresh_after = 0U;
+    refresh_services(state);
+}
+
 static void refresh_processes(LsmWindowsUiState *state)
 {
     if (!state || !state->process_list) return;
@@ -3434,8 +3473,10 @@ static LRESULT CALLBACK lsm_windows_window_proc(
 
         case WM_CONTEXTMENU: {
             if (!state || (state->active_page != LSM_TAB_PROCESSES &&
-                           state->active_page != LSM_TAB_DETAILS)) break;
-            HWND active_list = state->active_page == LSM_TAB_DETAILS
+                           state->active_page != LSM_TAB_DETAILS &&
+                           state->active_page != LSM_TAB_SERVICES)) break;
+            HWND active_list = state->active_page == LSM_TAB_SERVICES
+                ? state->services_list : state->active_page == LSM_TAB_DETAILS
                 ? state->details_list : state->process_list;
             if ((HWND)wparam != active_list || !active_list) break;
             POINT point = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
@@ -3455,7 +3496,9 @@ static LRESULT CALLBACK lsm_windows_window_proc(
                 ScreenToClient(active_list, &hit.pt);
                 row = ListView_HitTest(active_list, &hit);
             }
-            windows_process_menu(state, active_list, row, point);
+            if (state->active_page == LSM_TAB_SERVICES)
+                windows_service_menu(state, row, point);
+            else windows_process_menu(state, active_list, row, point);
             return 0;
         }
 
@@ -3466,7 +3509,8 @@ static LRESULT CALLBACK lsm_windows_window_proc(
 
             if (header->hwndFrom == state->process_list ||
                 header->hwndFrom == state->filesystem_list ||
-                header->hwndFrom == state->details_list) {
+                header->hwndFrom == state->details_list ||
+                header->hwndFrom == state->services_list) {
                 NMLVCUSTOMDRAW *custom = (NMLVCUSTOMDRAW *)lparam;
                 if (custom->nmcd.dwDrawStage == CDDS_PREPAINT)
                     return CDRF_NOTIFYITEMDRAW;
@@ -3491,6 +3535,9 @@ static LRESULT CALLBACK lsm_windows_window_proc(
                 ? ListView_GetHeader(state->details_list) : NULL;
             if (header->hwndFrom == details_header)
                 list_header = details_header;
+            HWND services_header = state->services_list
+                ? ListView_GetHeader(state->services_list) : NULL;
+            if (header->hwndFrom == services_header) list_header = services_header;
             if (header->hwndFrom == list_header) {
                 NMCUSTOMDRAW *custom = (NMCUSTOMDRAW *)lparam;
                 if (custom->dwDrawStage == CDDS_PREPAINT)

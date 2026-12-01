@@ -137,3 +137,89 @@ bool lsm_windows_services_collect(LsmWindowsServiceRow **rows, size_t *count)
     *count = used;
     return true;
 }
+
+/* A pending SCM request is not evidence of a completed transition. Query
+ * the same open service object until the target or a terminal failure. */
+static bool wait_service_state(SC_HANDLE service, DWORD desired,
+                               ULONGLONG deadline)
+{
+    for (;;) {
+        SERVICE_STATUS_PROCESS status = {0};
+        DWORD needed = 0U;
+        if (!QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO,
+                (BYTE *)&status, (DWORD)sizeof(status), &needed)) return false;
+        if (status.dwCurrentState == desired) return true;
+        if (desired == SERVICE_RUNNING && status.dwCurrentState == SERVICE_STOPPED) {
+            SetLastError(status.dwWin32ExitCode ? status.dwWin32ExitCode :
+                         ERROR_SERVICE_NOT_ACTIVE);
+            return false;
+        }
+        if (GetTickCount64() >= deadline) {
+            SetLastError(ERROR_TIMEOUT);
+            return false;
+        }
+        Sleep(50U);
+    }
+}
+
+static bool start_service(SC_HANDLE service, ULONGLONG deadline)
+{
+    if (!StartServiceW(service, 0U, NULL) &&
+        GetLastError() != ERROR_SERVICE_ALREADY_RUNNING) return false;
+    return wait_service_state(service, SERVICE_RUNNING, deadline);
+}
+
+static bool stop_service(SC_HANDLE service, ULONGLONG deadline)
+{
+    SERVICE_STATUS status = {0};
+    if (!ControlService(service, SERVICE_CONTROL_STOP, &status) &&
+        GetLastError() != ERROR_SERVICE_NOT_ACTIVE) return false;
+    return wait_service_state(service, SERVICE_STOPPED, deadline);
+}
+
+bool lsm_windows_service_action(const wchar_t *name,
+                                LsmWindowsServiceAction action,
+                                DWORD timeout_ms)
+{
+    if (!name || !*name || wcslen(name) > 256U || !timeout_ms ||
+        wcschr(name, L'/') || wcschr(name, L'\\')) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    DWORD access = SERVICE_QUERY_STATUS;
+    DWORD startup = SERVICE_NO_CHANGE;
+    switch (action) {
+        case LSM_WINDOWS_SERVICE_START: access |= SERVICE_START; break;
+        case LSM_WINDOWS_SERVICE_STOP: access |= SERVICE_STOP; break;
+        case LSM_WINDOWS_SERVICE_RESTART: access |= SERVICE_START | SERVICE_STOP; break;
+        case LSM_WINDOWS_SERVICE_AUTOMATIC: startup = SERVICE_AUTO_START; break;
+        case LSM_WINDOWS_SERVICE_MANUAL: startup = SERVICE_DEMAND_START; break;
+        case LSM_WINDOWS_SERVICE_DISABLE: startup = SERVICE_DISABLED; break;
+        default: SetLastError(ERROR_INVALID_PARAMETER); return false;
+    }
+    if (startup != SERVICE_NO_CHANGE) access = SERVICE_CHANGE_CONFIG;
+    SC_HANDLE manager = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (!manager) return false;
+    SC_HANDLE service = OpenServiceW(manager, name, access);
+    DWORD error = service ? ERROR_SUCCESS : GetLastError();
+    bool okay = false;
+    if (service) {
+        const ULONGLONG deadline = GetTickCount64() + timeout_ms;
+        if (startup != SERVICE_NO_CHANGE)
+            okay = ChangeServiceConfigW(service, SERVICE_NO_CHANGE, startup,
+                SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL, NULL, NULL) != FALSE;
+        else if (action == LSM_WINDOWS_SERVICE_START)
+            okay = start_service(service, deadline);
+        else if (action == LSM_WINDOWS_SERVICE_STOP)
+            okay = stop_service(service, deadline);
+        else if (stop_service(service, deadline)) {
+            if (GetTickCount64() >= deadline) SetLastError(ERROR_TIMEOUT);
+            else okay = start_service(service, deadline);
+        }
+        error = okay ? ERROR_SUCCESS : GetLastError();
+        CloseServiceHandle(service);
+    }
+    CloseServiceHandle(manager);
+    SetLastError(error);
+    return okay;
+}
