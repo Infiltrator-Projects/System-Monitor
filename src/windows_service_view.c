@@ -73,7 +73,7 @@ bool lsm_windows_services_collect(LsmWindowsServiceRow **rows, size_t *count)
     SC_HANDLE manager = OpenSCManagerW(NULL, NULL, SC_MANAGER_ENUMERATE_SERVICE |
                                                     SC_MANAGER_CONNECT);
     if (!manager) return false;
-    /* SCM enumeration supports a maximum 256 KiB page. Continue with the
+    /* SCM enumeration supports a maximum 262144-byte page. Continue with the
      * native resume handle; never publish a silently truncated inventory. */
     const DWORD capacity = 256U * 1024U;
     BYTE *page = malloc(capacity);
