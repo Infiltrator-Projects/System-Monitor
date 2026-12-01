@@ -9,6 +9,7 @@
 #include "monitor_platform.h"
 #include "process_backend.h"
 #include "windows_process_runtime.h"
+#include "windows_volume_view.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -26,6 +27,50 @@
 } while (0)
 
 static PROCESS_INFORMATION child;
+
+/* Synthetic extent topology tests exercise the actual projection used by
+ * the product. The exact artifact separately checks the real system volume. */
+static bool volume_projection_contract(void)
+{
+    LsmMonitor *monitor = calloc(1U, sizeof(*monitor));
+    REQUIRE(monitor != NULL);
+    const LsmPartitionInfo *rows[4] = {0};
+    size_t count = 99U;
+    REQUIRE(lsm_windows_volume_view(monitor, rows, 4U, &count));
+    REQUIRE(count == 0U);
+    monitor->disk_count = 2U;
+    monitor->disks[0].partition_count = 2U;
+    monitor->disks[1].partition_count = 2U;
+    LsmPartitionInfo *first = &monitor->disks[0].partitions[0];
+    LsmPartitionInfo *second = &monitor->disks[0].partitions[1];
+    LsmPartitionInfo *duplicate = &monitor->disks[1].partitions[0];
+    LsmPartitionInfo *third = &monitor->disks[1].partitions[1];
+    *first = (LsmPartitionInfo){.device = "Volume-A", .mount_point = "C:\\",
+        .filesystem = "NTFS", .usage_known = false};
+    *second = (LsmPartitionInfo){.device = "Volume-B", .mount_point = "D:\\",
+        .filesystem = "FAT32", .usage_known = true, .total_bytes = 0U};
+    *duplicate = (LsmPartitionInfo){.device = "volume-a", .mount_point = "C:\\",
+        .filesystem = "NTFS", .usage_known = true,
+        .total_bytes = 1000U, .used_bytes = 375U};
+    *third = (LsmPartitionInfo){.device = "Volume-C", .filesystem = "N/A"};
+    REQUIRE(lsm_windows_volume_view(monitor, rows, 4U, &count));
+    REQUIRE(count == 3U && rows[0] == duplicate && rows[1] == second &&
+            rows[2] == third && !rows[2]->usage_known);
+    REQUIRE(!lsm_windows_volume_view(monitor, rows, 2U, &count) && count == 0U);
+    first->usage_known = true;
+    first->total_bytes = 1000U;
+    first->used_bytes = 374U;
+    REQUIRE(!lsm_windows_volume_view(monitor, rows, 4U, &count) && count == 0U);
+    first->used_bytes = 375U;
+    REQUIRE(lsm_windows_volume_view(monitor, rows, 4U, &count) && count == 3U);
+    first->used_bytes = 1001U;
+    REQUIRE(!lsm_windows_volume_view(monitor, rows, 4U, &count) && count == 0U);
+    first->used_bytes = 375U;
+    memset(third->device, 'x', sizeof(third->device));
+    REQUIRE(!lsm_windows_volume_view(monitor, rows, 4U, &count) && count == 0U);
+    free(monitor);
+    return true;
+}
 
 static bool telemetry_contract(void)
 {
@@ -447,6 +492,9 @@ int main(int argc, char **argv)
     if (argc == 2 && strcmp(argv[1], "--disposable-tree") == 0)
         return disposable_tree_main();
     if (argc != 1) return EXIT_FAILURE;
+    const bool volumes = volume_projection_contract();
+    printf("%s: unique physical-volume projection and invalid snapshot rejection\n",
+           volumes ? "PASS" : "FAIL");
     const bool telemetry = telemetry_contract();
     printf("%s: native system telemetry\n", telemetry ? "PASS" : "FAIL");
     const bool processes = process_contract();
@@ -488,7 +536,7 @@ int main(int argc, char **argv)
     if (tree_leaf) CloseHandle(tree_leaf);
     const bool workers = worker_contract();
     printf("%s: repeated worker lifetime\n", workers ? "PASS" : "FAIL");
-    puts("NOT QUALIFIED: Windows App History, Startup Apps, Users, Details, Services, File Systems.");
+    puts("NOT QUALIFIED: Windows App History, Startup Apps, Users, Details, Services; File Systems full mount parity and recovery.");
     puts("NOT QUALIFIED: Windows efficiency failure recovery, I/O policy and full tree edge cases.");
-    return telemetry && processes && graceful && tree && workers ? EXIT_SUCCESS : EXIT_FAILURE;
+    return volumes && telemetry && processes && graceful && tree && workers ? EXIT_SUCCESS : EXIT_FAILURE;
 }

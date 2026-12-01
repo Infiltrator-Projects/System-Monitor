@@ -148,6 +148,22 @@ try {
         throw "Windows GUI startup failed: exit=$($process.ExitCode), stage=$status"
     }
 
+    Remove-Item -LiteralPath $startupMarker -ErrorAction SilentlyContinue
+    $process = Start-Process -FilePath $releaseExecutable `
+        -WorkingDirectory $repositoryRoot -ArgumentList '--filesystems-qualification' -PassThru
+    if (-not $process.WaitForExit(35000)) {
+        Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+        throw 'Windows File Systems qualification timed out.'
+    }
+    $status = if (Test-Path -LiteralPath $startupMarker) {
+        (Get-Content -LiteralPath $startupMarker -Raw).Trim()
+    } else {
+        'missing'
+    }
+    if ($process.ExitCode -ne 0 -or $status -ne 'filesystems_success') {
+        throw "Windows File Systems qualification failed: exit=$($process.ExitCode), stage=$status"
+    }
+
     $normal = Start-Process -FilePath $releaseExecutable `
         -WorkingDirectory $repositoryRoot -PassThru
     Start-Sleep -Seconds 5
@@ -174,6 +190,7 @@ $qualificationArguments = @(
     'src/monitor_backend_windows.c',
     'src/process_backend_windows.c',
     'src/windows_process_runtime.c',
+    'src/windows_volume_view.c',
     $commonLibrary
 ) + $backendLibraries + @(
     '-static-libgcc', '-o', $qualification

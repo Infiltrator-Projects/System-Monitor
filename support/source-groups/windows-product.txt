@@ -7,3 +7,4 @@ performance_view.c
 overview_history.c
 monitor_backend_windows.c
 process_backend_windows.c
+windows_volume_view.c
