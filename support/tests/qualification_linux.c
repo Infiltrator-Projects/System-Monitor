@@ -33,9 +33,12 @@
 #include "system_sources.h"
 #include "service_backend.h"
 #include "user_backend.h"
+#include "temporal_presentation.h"
+#include <infiltratr/temporal_posix.h>
 
 #include <errno.h>
 #include <math.h>
+#include <locale.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -1948,13 +1951,96 @@ static bool pressure_contract(void)
     return true;
 }
 
+/* Separate-process qualification uses Common's independently built native
+ * clock and calendar modules at their canonical installed locations. The
+ * oracle is literal civil arithmetic (not a second call to the renderer). */
+static bool temporal_resource_contract(void)
+{
+    REQUIRE(setlocale(LC_ALL, "C") != NULL);
+    REQUIRE(setenv("TZ", "UTC0", 1) == 0);
+    tzset();
+    char marker[1024];
+    REQUIRE(path_for(marker, sizeof(marker), "temporal-provider-marker"));
+    REQUIRE(setenv("INFILTRATR_TEMPORAL_PROVIDER_MARKER_PATH", marker, 1) == 0);
+    char text[LSM_TEMPORAL_PRESENTATION_CAPACITY];
+    REQUIRE(lsm_temporal_format_epoch_microseconds(-1, true, true, true,
+                                                    text, sizeof(text)));
+    REQUIRE(strcmp(text, "12/31/69 23:59:59 +0000") == 0);
+    REQUIRE(lsm_temporal_format_epoch_seconds(0, true, true, false,
+                                             text, sizeof(text)));
+    REQUIRE(strcmp(text, "01/01/70 00:00 +0000") == 0);
+    REQUIRE(lsm_temporal_format_duration_seconds(90061U, text, sizeof(text)));
+    REQUIRE(strcmp(text, "1d 01:01:01") == 0);
+    REQUIRE(lsm_temporal_format_remaining_seconds(3661U, text, sizeof(text)));
+    REQUIRE(strcmp(text, "1h 01m") == 0);
+    REQUIRE(lsm_temporal_format_remaining_seconds(0U, text, sizeof(text)));
+    REQUIRE(strcmp(text, "N/A") == 0);
+    REQUIRE(!lsm_temporal_format_epoch_seconds(INT64_MAX, true, true, true,
+                                               text, sizeof(text)));
+    REQUIRE(strcmp(text, "N/A") == 0);
+    char short_text[4];
+    REQUIRE(!lsm_temporal_format_epoch_seconds(0, true, true, true,
+                                              short_text, sizeof(short_text)));
+    REQUIRE(strcmp(short_text, "N/A") == 0);
+
+    REQUIRE(write_fixture("temporal-provider-marker",
+        "provider=system-settings\npolicy-version=3\ncontract=infiltratr-temporal-v3\n"));
+    InfiltratrTemporalPolicyV3 policy;
+    REQUIRE(infiltratr_temporal_policy_v3_default(&policy));
+    strcpy(policy.clock_mode, "standard-24");
+    strcpy(policy.calendar, "thai-buddhist-solar");
+    policy.show_seconds = true;
+    REQUIRE(infiltratr_temporal_posix_policy_save(&policy) == 0);
+    settle(600U); /* Production refresh interval is 500 ms. */
+    /* POSIX TZ defines a positive civil offset of 05:30:45, deliberately
+     * including seconds. -1 microsecond must floor to the previous second. */
+    REQUIRE(setenv("TZ", "TST-5:30:45", 1) == 0);
+    tzset();
+    REQUIRE(lsm_temporal_format_epoch_microseconds(-1, true, true, false,
+                                                    text, sizeof(text)));
+    REQUIRE(strcmp(text, "1 January 2513 B.E. 05:30:44 +053045") == 0);
+    REQUIRE(lsm_temporal_format_epoch_microseconds(0, false, true, false,
+                                                   text, sizeof(text)));
+    REQUIRE(strcmp(text, "05:30:45 +053045") == 0);
+    REQUIRE(lsm_temporal_format_duration_seconds(90061U, text, sizeof(text)));
+    REQUIRE(strcmp(text, "1d 01:01:01") == 0);
+    REQUIRE(!lsm_temporal_format_duration_seconds(UINT64_MAX, text, sizeof(text)));
+    REQUIRE(strcmp(text, "N/A") == 0);
+
+    /* A calendar selection remains active when the clock switches to
+     * native locale mode; policy precision overrides the caller default. */
+    strcpy(policy.clock_mode, "standard");
+    policy.show_seconds = false;
+    REQUIRE(infiltratr_temporal_posix_policy_save(&policy) == 0);
+    settle(600U);
+    REQUIRE(lsm_temporal_format_epoch_seconds(0, true, true, true,
+                                             text, sizeof(text)));
+    REQUIRE(strcmp(text, "1 January 2513 B.E. 05:30 +053045") == 0);
+    REQUIRE(lsm_temporal_format_duration_seconds(90061U, text, sizeof(text)));
+    REQUIRE(strcmp(text, "1d 01:01") == 0);
+    REQUIRE(!lsm_temporal_format_epoch_seconds(0, true, true, true,
+                                              short_text, sizeof(short_text)));
+    REQUIRE(strcmp(short_text, "N/A") == 0);
+    /* Losing authority returns to native presentation, never stale
+     * selected resources. Canonical time remains unchanged. */
+    REQUIRE(unlink(marker) == 0);
+    settle(600U);
+    REQUIRE(setenv("TZ", "UTC0", 1) == 0);
+    tzset();
+    REQUIRE(lsm_temporal_format_epoch_seconds(0, true, true, true,
+                                             text, sizeof(text)));
+    REQUIRE(strcmp(text, "01/01/70 00:00:00 +0000") == 0);
+    return true;
+}
+
 typedef bool (*Contract)(void);
 
 int main(int argc, char **argv)
 {
     const bool workers_only = argc == 2 && strcmp(argv[1], "--workers") == 0;
     const bool gui_only = argc == 2 && strcmp(argv[1], "--gui") == 0;
-    if (argc > 2 || (argc == 2 && !workers_only && !gui_only)) return EXIT_FAILURE;
+    const bool temporal_only = argc == 2 && strcmp(argv[1], "--temporal") == 0;
+    if (argc > 2 || (argc == 2 && !workers_only && !gui_only && !temporal_only)) return EXIT_FAILURE;
     char root[] = "/tmp/system-monitor-qualification-XXXXXX";
     if (!mkdtemp(root)) return EXIT_FAILURE;
     (void)snprintf(fixture_root, sizeof(fixture_root), "%s", root);
@@ -1963,6 +2049,12 @@ int main(int argc, char **argv)
         setenv("HOME", home, 1) != 0 || setenv("XDG_CONFIG_HOME", home, 1) != 0 ||
         setenv("XDG_CACHE_HOME", home, 1) != 0 || setenv("XDG_DATA_HOME", home, 1) != 0)
         return EXIT_FAILURE;
+    if (temporal_only) {
+        const bool okay = temporal_resource_contract();
+        printf("%s: independent native clock/calendar resources, civil offsets and duration\n",
+               okay ? "PASS" : "FAIL");
+        return okay ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
     static const struct { const char *name; Contract run; } cases[] = {
         {"independent counter arithmetic and missing-data semantics", accounting_contract},
         {"live native telemetry and hardware inventory", live_monitor_contract},

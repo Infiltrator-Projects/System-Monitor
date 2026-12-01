@@ -753,14 +753,14 @@ static bool session_inventory_contract(void)
 /* The registry fixture deliberately lives outside every real autostart
  * location. Native Windows registry APIs write the evidence consumed by
  * the production discovery path, including nonterminated values. */
-static bool startup_registry_checks(const wchar_t *key)
+static bool startup_registry_checks(const wchar_t *key, bool unterminated_normalized)
 {
     LsmWindowsStartupRow *rows = NULL;
     size_t count = 0U;
     REQUIRE(lsm_windows_startup_collect_registry(HKEY_CURRENT_USER, key, 0U,
         LSM_WINDOWS_STARTUP_USER_RUN, &rows, &count));
-    REQUIRE(rows != NULL && count == 3U);
-    bool exact = false, expanded = false, invalid = false;
+    REQUIRE(rows != NULL && count == 4U);
+    bool exact = false, expanded = false, invalid = false, unterminated = false;
     for (size_t i = 0U; i < count; ++i) {
         REQUIRE(rows[i].source == LSM_WINDOWS_STARTUP_USER_RUN);
         if (wcscmp(rows[i].name, L"Unicode \x00e9") == 0)
@@ -771,9 +771,16 @@ static bool startup_registry_checks(const wchar_t *key)
                        wcscmp(rows[i].command, L"%SystemRoot%\\fixture.exe") == 0;
         else if (wcscmp(rows[i].name, L"Malformed") == 0)
             invalid = !rows[i].command_available && !rows[i].command[0];
+        else if (wcscmp(rows[i].name, L"Unterminated") == 0)
+            unterminated = unterminated_normalized ?
+                rows[i].command_available && wcscmp(rows[i].command, L"xy") == 0 :
+                !rows[i].command_available && !rows[i].command[0];
     }
     lsm_windows_startup_free(rows, count);
-    REQUIRE(exact && expanded && invalid);
+    if (!(exact && expanded && invalid && unterminated))
+        fprintf(stderr, "Startup registry oracle: exact=%d expandable=%d malformed=%d unterminated=%d normalized=%d\n",
+            exact, expanded, invalid, unterminated, unterminated_normalized);
+    REQUIRE(exact && expanded && invalid && unterminated);
     return true;
 }
 
@@ -787,7 +794,8 @@ static bool startup_registry_contract(void)
         KEY_SET_VALUE | KEY_QUERY_VALUE, NULL, &fixture, NULL) == ERROR_SUCCESS);
     static const wchar_t exact[] = L"\"C:\\Program Files\\fixture.exe\" --test";
     static const wchar_t expanded[] = L"%SystemRoot%\\fixture.exe";
-    static const wchar_t malformed[] = {L'x', L'y'};
+    static const wchar_t malformed[] = {L'x', L'\0', L'y', L'\0'};
+    static const wchar_t unterminated[] = {L'x', L'y'};
     const DWORD other = 9U;
     const bool prepared =
         RegSetValueExW(fixture, L"Unicode \x00e9", 0U, REG_SZ,
@@ -796,10 +804,28 @@ static bool startup_registry_contract(void)
             (const BYTE *)expanded, (DWORD)sizeof(expanded)) == ERROR_SUCCESS &&
         RegSetValueExW(fixture, L"Malformed", 0U, REG_SZ,
             (const BYTE *)malformed, (DWORD)sizeof(malformed)) == ERROR_SUCCESS &&
+        RegSetValueExW(fixture, L"Unterminated", 0U, REG_SZ,
+            (const BYTE *)unterminated, (DWORD)sizeof(unterminated)) == ERROR_SUCCESS &&
         RegSetValueExW(fixture, L"Not a command", 0U, REG_DWORD,
             (const BYTE *)&other, (DWORD)sizeof(other)) == ERROR_SUCCESS;
+    /* The native registry may canonicalize a missing final NUL on write.
+     * Inspect actual stored bytes independently; an embedded nonzero suffix
+     * is malformed regardless of that behavior. */
+    wchar_t raw[16] = {0};
+    DWORD bytes = (DWORD)sizeof(raw), type = 0U;
+    const bool malformed_stored =
+        RegQueryValueExW(fixture, L"Malformed", NULL, &type, (BYTE *)raw, &bytes) == ERROR_SUCCESS &&
+        type == REG_SZ && bytes == sizeof(malformed) && memcmp(raw, malformed, sizeof(malformed)) == 0;
+    memset(raw, 0, sizeof(raw));
+    bytes = (DWORD)sizeof(raw);
+    const bool unterminated_stored =
+        RegQueryValueExW(fixture, L"Unterminated", NULL, &type, (BYTE *)raw, &bytes) == ERROR_SUCCESS &&
+        type == REG_SZ && (bytes == sizeof(unterminated) || bytes == sizeof(unterminated) + sizeof(wchar_t)) &&
+        memcmp(raw, unterminated, sizeof(unterminated)) == 0 && raw[2] == L'\0';
+    const bool normalized = bytes == sizeof(unterminated) + sizeof(wchar_t);
     RegCloseKey(fixture);
-    const bool okay = prepared && startup_registry_checks(key);
+    const bool okay = prepared && malformed_stored && unterminated_stored &&
+        startup_registry_checks(key, normalized);
     const bool removed = RegDeleteTreeW(HKEY_CURRENT_USER, key) == ERROR_SUCCESS;
     REQUIRE(okay && removed);
     LsmWindowsStartupRow *rows = NULL;

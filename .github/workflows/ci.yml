@@ -26,7 +26,7 @@ jobs:
           sudo dpkg --add-architecture i386
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang cmake doxygen g++ gcc git libc6-dev-i386 libgtk-3-dev \
+            clang cmake doxygen g++ gcc git libc6-dev-i386 libgtk-3-dev libicu-dev \
             linux-libc-dev:i386 make pkg-config xauth xvfb
 
       - name: Verify verification-toolchain contract
@@ -91,15 +91,34 @@ jobs:
           cmake -S . -B build-cmake -DCMAKE_BUILD_TYPE=Release
           cmake --build build-cmake --target system-monitor --parallel 2
 
+      - name: Stage independently built Common temporal resources
+        shell: bash
+        run: |
+          set -euxo pipefail
+          make -C src/infiltratr-common/resources/temporal -j2 \
+            "build/clock-resources/Standard 24-Hour Clock.so" \
+            "build/calendar-resources/Historical Thai Buddhist Solar Calendar.so"
+          sudo install -d /System/Resources/Clocks /System/Resources/Calendars
+          sudo install -m 0644 \
+            "src/infiltratr-common/resources/temporal/build/clock-resources/Standard 24-Hour Clock.so" \
+            /System/Resources/Clocks/
+          sudo install -m 0644 \
+            "src/infiltratr-common/resources/temporal/build/calendar-resources/Historical Thai Buddhist Solar Calendar.so" \
+            /System/Resources/Calendars/
+
       - name: Execute native production qualification
         run: |
           ulimit -s 65536
           REQUIRE_I386=1 make check
+          make qualification-temporal
 
       - name: Execute memory and undefined-behaviour qualification
         run: |
           ulimit -s 65536
           make sanitizer-check
+          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+            make BUILD_DIR=build-qualification-asan ENABLE_LTO=0 CFLAGS='-O1 -g' \
+              CC='gcc -fsanitize=address,undefined -fno-omit-frame-pointer' qualification-temporal
 
   linux-release:
     name: Build and qualify Linux release artifacts
