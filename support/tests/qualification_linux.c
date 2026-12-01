@@ -1690,6 +1690,76 @@ static bool history_reload_contract(void)
     return true;
 }
 
+/* Read native PSI through an independent fixed-format stdio oracle. Kernel
+ * counters can advance between reads; bracket the production sample rather
+ * than requiring equality with a separately timed observation. */
+static bool native_pressure_total(const char *path, uint64_t *total)
+{
+    FILE *file = fopen(path, "r");
+    if (!file) return false;
+    double a = 0.0, b = 0.0, c = 0.0;
+    unsigned long long value = 0U;
+    const int matched = fscanf(file, "some avg10=%lf avg60=%lf avg300=%lf total=%llu",
+                               &a, &b, &c, &value);
+    const bool okay = fclose(file) == 0 && matched == 4 &&
+                      percent(a) && percent(b) && percent(c);
+    if (okay) *total = (uint64_t)value;
+    return okay;
+}
+
+static bool pressure_contract(void)
+{
+    LsmPressureInfo info = {0};
+    REQUIRE(lsm_pressure_parse(
+        "full total=9 avg300=3 avg60=2 avg10=1 extension=on\n"
+        "some extension=off avg300=6 total=18446744073709551615 avg10=0 avg60=4\n",
+        &info));
+    REQUIRE(info.available && info.full_available &&
+            info.some_total_us == UINT64_MAX && info.full_total_us == 9U &&
+            approximately(info.some_avg10, 0.0) &&
+            approximately(info.some_avg60, 4.0) &&
+            approximately(info.some_avg300, 6.0) &&
+            approximately(info.full_avg10, 1.0));
+    const char *invalid[] = {
+        "some avg10=0 avg60=1 avg300=2 total=3 next=x next=y\n",
+        "some avg10=0 avg60=1 avg300=2 total=3 avg10=0\n",
+        "some avg10=0 avg60=1 avg300=2 total=18446744073709551616\n",
+        "some avg10=0 avg60=1 avg300=2 total=3 next=a=b\n",
+        "some avg10=0 avg60=1 avg300=2 total=3 next=\n",
+        "some avg10=0 avg60=1 avg300=2 total=3\nfull avg10=0 avg60=1 total=3\n",
+        "some avg10=0 avg60=1 avg300=2 total=3\nsome avg10=0 avg60=1 avg300=2 total=3\n",
+        "some avg10=0 avg60=1 avg300=2 total=3",
+        "some avg10=-1 avg60=1 avg300=2 total=3\n",
+        "some avg10=101 avg60=1 avg300=2 total=3\n",
+        "some avg10=inf avg60=1 avg300=2 total=3\n"
+    };
+    for (size_t i = 0U; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        info.available = true;
+        info.full_available = true;
+        info.some_total_us = UINT64_MAX;
+        REQUIRE(!lsm_pressure_parse(invalid[i], &info));
+        REQUIRE(!info.available && !info.full_available &&
+                info.some_total_us == 0U && info.full_total_us == 0U);
+    }
+    const char *paths[] = {"/proc/pressure/cpu", "/proc/pressure/memory",
+                           "/proc/pressure/io"};
+    for (size_t i = 0U; i < sizeof(paths) / sizeof(paths[0]); ++i) {
+        uint64_t before = 0U, after = 0U;
+        REQUIRE(native_pressure_total(paths[i], &before));
+        REQUIRE(lsm_pressure_read(paths[i], &info));
+        REQUIRE(native_pressure_total(paths[i], &after));
+        REQUIRE(info.available && before <= info.some_total_us &&
+                info.some_total_us <= after &&
+                percent(info.some_avg10) && percent(info.some_avg60) &&
+                percent(info.some_avg300));
+        if (i != 0U) REQUIRE(info.full_available);
+        if (info.full_available)
+            REQUIRE(percent(info.full_avg10) && percent(info.full_avg60) &&
+                    percent(info.full_avg300));
+    }
+    return true;
+}
+
 typedef bool (*Contract)(void);
 
 int main(int argc, char **argv)
@@ -1728,7 +1798,8 @@ int main(int argc, char **argv)
         {"Native network identity and bracketed sysfs byte-counter oracle", native_network_counter_contract},
         {"Isolated native service D-Bus replies, actions, denial and cancellation", service_bus_contract},
         {"Exact CSV export, formula safety, native permissions and atomic failures", export_bytes_contract},
-        {"Production history model reload, corrupt-row recovery and cumulative deltas", history_reload_contract}
+        {"Production history model reload, corrupt-row recovery and cumulative deltas", history_reload_contract},
+        {"PSI duplicate extensions, malformed records and native counter bounds", pressure_contract}
     };
     unsigned failures = 0U, executed = 0U;
     for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {

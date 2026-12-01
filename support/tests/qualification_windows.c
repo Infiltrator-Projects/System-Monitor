@@ -640,8 +640,15 @@ static bool service_action_contract(void)
     REQUIRE(length > 0U && length < MAX_PATH);
     REQUIRE(swprintf(name, 128U, L"SystemMonitorQualification_%lu_%llu",
         (unsigned long)GetCurrentProcessId(), (unsigned long long)GetTickCount64()) > 0);
-    REQUIRE(swprintf(command, MAX_PATH + 80U, L"\\\"%ls\\\" --disposable-service",
-                     executable) > 0);
+    /* SCM accepts a quoted executable followed by arguments, not escaped
+     * literal quote characters. Verify the exact image command before
+     * exercising the real start operation. */
+    const int command_length = swprintf(command, MAX_PATH + 80U,
+        L"\"%ls\" --disposable-service", executable);
+    REQUIRE(command_length > 0 && (size_t)command_length < MAX_PATH + 80U);
+    REQUIRE(command[0] == L'"' && command[length + 1U] == L'"' &&
+            wcscmp(command + length + 2U, L" --disposable-service") == 0);
+    REQUIRE(GetFileAttributesW(executable) != INVALID_FILE_ATTRIBUTES);
     SC_HANDLE manager = OpenSCManagerW(NULL, NULL,
         SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE);
     REQUIRE(manager != NULL);

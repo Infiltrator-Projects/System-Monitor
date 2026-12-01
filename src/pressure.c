@@ -11,6 +11,7 @@
 
 #include "common.h"
 
+#include <glib.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -25,8 +26,8 @@ typedef struct {
     bool have_total;
 } PressureLine;
 
-static bool parse_pressure_line(char *line, const char *kind,
-                                PressureLine *parsed)
+static bool parse_pressure_fields(char *line, const char *kind,
+                                  PressureLine *parsed, GHashTable *keys)
 {
     if (!line || !kind || !parsed) return false;
     *parsed = (PressureLine){0};
@@ -42,6 +43,9 @@ static bool parse_pressure_line(char *line, const char *kind,
             strchr(equals + 1, '=') != NULL) return false;
         *equals = '\0';
         const char *value = equals + 1;
+        /* Unknown extension fields are forward compatible, but duplicate
+         * identities are ambiguous even when their values are ignored. */
+        if (!g_hash_table_add(keys, token)) return false;
 
         if (strcmp(token, "avg10") == 0) {
             if (parsed->have_avg10) return false;
@@ -75,6 +79,16 @@ static bool parse_pressure_line(char *line, const char *kind,
 
     return parsed->have_avg10 && parsed->have_avg60 &&
            parsed->have_avg300 && parsed->have_total;
+}
+
+static bool parse_pressure_line(char *line, const char *kind,
+                                PressureLine *parsed)
+{
+    /* The table borrows keys from the mutable line, which outlives it. */
+    GHashTable *keys = g_hash_table_new(g_str_hash, g_str_equal);
+    const bool okay = parse_pressure_fields(line, kind, parsed, keys);
+    g_hash_table_destroy(keys);
+    return okay;
 }
 
 bool lsm_pressure_parse(const char *text, LsmPressureInfo *pressure)
