@@ -66,14 +66,35 @@ bool lsm_service_backend_action(const char *name,
                                 GCancellable *cancellable,
                                 GError **error);
 
-/** Linux systemd transport boundary. The caller retains the connection;
- * these operations use the same protocol and validation as the system-bus
- * wrappers, allowing an independently owned bus without touching live units. */
+/**
+ * Collect the complete inventory through a caller-owned Linux systemd bus.
+ *
+ * The same protocol validation as the system-bus wrapper applies. The
+ * caller retains the connection; no host bus is opened by this operation.
+ * @param [in] bus Connected D-Bus transport owned by the caller.
+ * @param [out] out_entries Caller-owned result array, NULL on failure or empty inventory.
+ * @param [out] out_count Number of entries returned; zero on failure.
+ * @param [in] cancellable Optional cancellation token.
+ * @param [out] error Optional native failure detail.
+ * @return true only when both inventory replies were collected and validated.
+ */
 bool lsm_service_backend_collect_on_bus(GDBusConnection *bus,
                                         LsmServiceEntry **out_entries,
                                         size_t *out_count,
                                         GCancellable *cancellable,
                                         GError **error);
+/**
+ * Request a service action through a caller-owned Linux systemd bus.
+ *
+ * Enable and disable include the required manager reload. A false result
+ * after a unit-file change does not imply that change was rolled back.
+ * @param [in] bus Connected D-Bus transport owned by the caller.
+ * @param [in] name Native service identity returned by inventory.
+ * @param [in] action Requested generic service operation.
+ * @param [in] cancellable Optional cancellation token.
+ * @param [out] error Optional native failure detail.
+ * @return true when all required manager replies were accepted and validated.
+ */
 bool lsm_service_backend_action_on_bus(GDBusConnection *bus,
                                        const char *name,
                                        LsmServiceAction action,
