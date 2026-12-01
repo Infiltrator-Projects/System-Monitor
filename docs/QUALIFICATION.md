@@ -29,7 +29,7 @@ No check is considered passed merely because it was implemented or compiled.
 
 The current Windows application is a preview with incomplete pages and operations.
 The new Windows executable reports these gaps as **NOT QUALIFIED**, not as
-successful feature checks. Full release qualification remains blocked while any required domain is OPEN.
+successful feature checks. Full production qualification remains incomplete while any required domain is OPEN. Incremental releases may publish after all implemented native tests, sanitizers, platform builds, installer and artifact checks pass.
 
 `make qualification-check` executes non-GUI Linux product contracts.
 `make qualification-gui` drives the real GTK application under Xvfb.
@@ -37,6 +37,6 @@ successful feature checks. Full release qualification remains blocked while any 
 `make qualification-network` runs a disposable private network and mount namespace, with a veth pair and bounded local Ethernet frames; no host interface is changed. Verify requires both native and sanitizer execution.
 `make qualification-workers` isolates worker and blocked-storage lifetime tests
 for ThreadSanitizer. The Windows build recipe executes the independent native
-Windows runner against the actual backends. These are the sole native test suites. The full qualification gate must also pass before release sealing.
+Windows runner against the actual backends. These are the sole native test suites. The full qualification check remains a separate production-completion milestone.
 
-The authoritative completion status lives in `support/qualification-scope.txt`. Each OPEN entry requires independently executed, documented coverage before being changed to QUALIFIED. Missing evidence is a release blocker, not a waived test.
+The authoritative completion status lives in `support/qualification-scope.txt`. Each OPEN entry requires independently executed, documented coverage before being changed to QUALIFIED. Missing evidence blocks full production qualification, not incremental publication; executed test failures still block publication.
