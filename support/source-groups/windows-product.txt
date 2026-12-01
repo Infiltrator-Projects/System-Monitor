@@ -8,3 +8,4 @@ overview_history.c
 monitor_backend_windows.c
 process_backend_windows.c
 windows_volume_view.c
+windows_service_view.c

@@ -10,6 +10,7 @@
 #include "process_backend.h"
 #include "windows_process_runtime.h"
 #include "windows_volume_view.h"
+#include "windows_service_view.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -494,6 +495,46 @@ static bool worker_contract(void)
     return true;
 }
 
+static bool service_inventory_contract(void)
+{
+    LsmWindowsServiceRow *rows = NULL;
+    size_t count = 0U;
+    REQUIRE(lsm_windows_services_collect(&rows, &count));
+    REQUIRE(rows != NULL && count > 0U);
+    SC_HANDLE manager = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    REQUIRE(manager != NULL);
+    SC_HANDLE eventlog = OpenServiceW(manager, L"EventLog", SERVICE_QUERY_STATUS |
+                                                          SERVICE_QUERY_CONFIG);
+    REQUIRE(eventlog != NULL);
+    SERVICE_STATUS_PROCESS native = {0};
+    DWORD needed = 0U;
+    REQUIRE(QueryServiceStatusEx(eventlog, SC_STATUS_PROCESS_INFO,
+        (BYTE *)&native, (DWORD)sizeof(native), &needed));
+    REQUIRE(!QueryServiceConfigW(eventlog, NULL, 0U, &needed));
+    REQUIRE(GetLastError() == ERROR_INSUFFICIENT_BUFFER && needed > 0U);
+    QUERY_SERVICE_CONFIGW *config = malloc(needed);
+    REQUIRE(config != NULL && QueryServiceConfigW(eventlog, config, needed, &needed));
+    size_t matches = 0U;
+    for (size_t i = 0U; i < count; ++i) {
+        REQUIRE(rows[i].name[0] != L'\0');
+        if (i > 0U) REQUIRE(wcscmp(rows[i-1U].name, rows[i].name) < 0);
+        if (lstrcmpiW(rows[i].name, L"EventLog") == 0) {
+            ++matches;
+            REQUIRE(rows[i].state == native.dwCurrentState);
+            REQUIRE(rows[i].pid == native.dwProcessId);
+            REQUIRE(rows[i].start_type == config->dwStartType);
+        }
+    }
+    free(config);
+    CloseServiceHandle(eventlog);
+    CloseServiceHandle(manager);
+    free(rows);
+    REQUIRE(matches == 1U);
+    REQUIRE(wcscmp(lsm_windows_service_state(SERVICE_RUNNING), L"Running") == 0);
+    REQUIRE(wcscmp(lsm_windows_service_start_type(MAXDWORD), L"N/A") == 0);
+    return true;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--disposable-child") == 0) {
@@ -505,6 +546,9 @@ int main(int argc, char **argv)
     if (argc == 2 && strcmp(argv[1], "--disposable-tree") == 0)
         return disposable_tree_main();
     if (argc != 1) return EXIT_FAILURE;
+    const bool services = service_inventory_contract();
+    printf("%s: native SCM inventory, service identity, state, PID and startup policy\n",
+           services ? "PASS" : "FAIL");
     const bool volumes = volume_projection_contract();
     printf("%s: unique physical-volume projection and invalid snapshot rejection\n",
            volumes ? "PASS" : "FAIL");
@@ -549,7 +593,7 @@ int main(int argc, char **argv)
     if (tree_leaf) CloseHandle(tree_leaf);
     const bool workers = worker_contract();
     printf("%s: repeated worker lifetime\n", workers ? "PASS" : "FAIL");
-    puts("NOT QUALIFIED: Windows App History, Startup Apps, Users, Services; Details full column/sort/filter parity; File Systems full mount parity and recovery.");
+    puts("NOT QUALIFIED: Windows App History, Startup Apps, Users; Services native controls; Details full column/sort/filter parity; File Systems full mount parity and recovery.");
     puts("NOT QUALIFIED: Windows efficiency failure recovery, I/O policy and full tree edge cases.");
-    return volumes && telemetry && processes && graceful && tree && workers ? EXIT_SUCCESS : EXIT_FAILURE;
+    return services && volumes && telemetry && processes && graceful && tree && workers ? EXIT_SUCCESS : EXIT_FAILURE;
 }

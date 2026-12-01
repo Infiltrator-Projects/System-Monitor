@@ -22,6 +22,7 @@
 #include "windows_process_runtime.h"
 #include "windows_theme.h"
 #include "windows_volume_view.h"
+#include "windows_service_view.h"
 
 #include <infiltratr/core.h>
 #include <infiltratr/design.h>
@@ -74,6 +75,8 @@ typedef struct {
     HWND process_list;
     HWND filesystem_list;
     HWND details_list;
+    HWND services_list;
+    ULONGLONG services_refresh_after;
     uint64_t filesystem_generation;
     HFONT body_font;
     HFONT body_bold_font;
@@ -138,6 +141,40 @@ static LRESULT CALLBACK lsm_windows_window_proc(
 static LRESULT CALLBACK lsm_windows_about_proc(
     HWND window, UINT message, WPARAM wparam, LPARAM lparam);
 static void show_page(LsmWindowsUiState *state, LsmTabIndex page);
+/* Compare the actual visible Services page to the native SCM query for
+ * a stable built-in service, with no mutation of host services. */
+static bool qualify_services_page(LsmWindowsUiState *state)
+{
+    SC_HANDLE manager = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (!manager) return false;
+    SC_HANDLE service = OpenServiceW(manager, L"EventLog", SERVICE_QUERY_STATUS);
+    SERVICE_STATUS_PROCESS native = {0};
+    DWORD needed = 0U;
+    const bool queried = service && QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO,
+        (BYTE *)&native, (DWORD)sizeof(native), &needed);
+    if (service) CloseServiceHandle(service);
+    CloseServiceHandle(manager);
+    if (!queried) return false;
+    show_page(state, LSM_TAB_SERVICES);
+    const int count = ListView_GetItemCount(state->services_list);
+    for (int row = 0; row < count; ++row) {
+        wchar_t value[257] = L"";
+        LVITEMW item = {0};
+        item.pszText = value;
+        item.cchTextMax = 257;
+        (void)SendMessageW(state->services_list, LVM_GETITEMTEXTW, (WPARAM)row, (LPARAM)&item);
+        if (lstrcmpiW(value, L"EventLog") != 0) continue;
+        item.iSubItem = 2;
+        (void)SendMessageW(state->services_list, LVM_GETITEMTEXTW, (WPARAM)row, (LPARAM)&item);
+        if (native.dwCurrentState != SERVICE_RUNNING || wcscmp(value, L"Running") != 0 ||
+            !IsWindowVisible(state->services_list) || IsWindowVisible(state->process_list))
+            return false;
+        show_page(state, LSM_TAB_PERFORMANCE);
+        return !IsWindowVisible(state->services_list);
+    }
+    return false;
+}
+
 int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous_instance,
                    LPSTR command_line, int show_command);
 
@@ -2115,6 +2152,15 @@ static void paint_window(LsmWindowsUiState *state, HDC target)
         draw_overview_page(state, dc, content);
     else if (state->active_page == LSM_TAB_FILESYSTEMS)
         draw_filesystem_page_header(state, dc, content);
+    else if (state->active_page == LSM_TAB_SERVICES) {
+        RECT title = {content.left, content.top, content.right, content.top + 40};
+        RECT subtitle = {content.left, content.top + 40, content.right, content.top + 68};
+        draw_text(dc, L"Services", title, state->title_font, state->theme.palette.heading,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        draw_text(dc, L"Native Service Control Manager inventory and startup policy",
+                  subtitle, state->body_font, state->theme.palette.summary,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
     else
         draw_placeholder_page(state, dc, content);
 
@@ -2126,7 +2172,7 @@ static void apply_process_list_theme(LsmWindowsUiState *state)
 {
     if (!state) return;
     const HWND lists[] = {state->process_list, state->filesystem_list,
-                          state->details_list};
+                          state->details_list, state->services_list};
     for (size_t i = 0U; i < sizeof(lists) / sizeof(lists[0]); ++i) {
         if (!lists[i]) continue;
         ListView_SetBkColor(lists[i], state->theme.palette.input);
@@ -2346,6 +2392,31 @@ static bool initialise_details_list(LsmWindowsUiState *state)
     return true;
 }
 
+static bool initialise_services_list(LsmWindowsUiState *state)
+{
+    state->services_list = CreateWindowExW(0U, WC_LISTVIEWW, L"",
+        WS_CHILD | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+        0, 0, 0, 0, state->window, NULL, state->instance, NULL);
+    if (!state->services_list) return false;
+    SendMessageW(state->services_list, WM_SETFONT, (WPARAM)state->body_font, TRUE);
+    SendMessageW(state->services_list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0,
+                 LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    static const wchar_t *const headings[] = {L"Service", L"Display name",
+        L"Status", L"PID", L"Startup"};
+    static const int widths[] = {250, 320, 130, 100, 130};
+    for (int i = 0; i < 5; ++i) {
+        LVCOLUMNW column = {0};
+        column.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+        column.pszText = (wchar_t *)headings[i];
+        column.cx = widths[i];
+        column.iSubItem = i;
+        if (SendMessageW(state->services_list, LVM_INSERTCOLUMNW,
+                          (WPARAM)i, (LPARAM)&column) < 0) return false;
+    }
+    apply_process_list_theme(state);
+    return true;
+}
+
 static bool create_children(LsmWindowsUiState *state)
 {
     if (!state || !state->window) return false;
@@ -2360,7 +2431,8 @@ static bool create_children(LsmWindowsUiState *state)
         state->process_list, WM_SETFONT,
         (WPARAM)state->body_font, TRUE);
     initialise_process_list(state);
-    return initialise_filesystem_list(state) && initialise_details_list(state);
+    return initialise_filesystem_list(state) && initialise_details_list(state) &&
+           initialise_services_list(state);
 }
 
 static void layout_process_list(LsmWindowsUiState *state)
@@ -2385,6 +2457,9 @@ static void layout_process_list(LsmWindowsUiState *state)
     if (state->details_list)
         MoveWindow(state->details_list, content.left, top,
                    content.right - content.left, content.bottom - top, TRUE);
+    if (state->services_list)
+        MoveWindow(state->services_list, content.left, top,
+                   content.right - content.left, content.bottom - top, TRUE);
 }
 
 static void update_process_visibility(LsmWindowsUiState *state)
@@ -2400,6 +2475,9 @@ static void update_process_visibility(LsmWindowsUiState *state)
     if (state->details_list)
         ShowWindow(state->details_list,
             state->active_page == LSM_TAB_DETAILS ? SW_SHOW : SW_HIDE);
+    if (state->services_list)
+        ShowWindow(state->services_list,
+            state->active_page == LSM_TAB_SERVICES ? SW_SHOW : SW_HIDE);
 }
 
 static void list_view_set_text(HWND list, int row, int column,
@@ -2493,6 +2571,50 @@ static void refresh_filesystems(LsmWindowsUiState *state)
     if (count == 0U) lstrcpyW(status, L"File Systems - no mapped physical volumes reported");
     else (void)swprintf(status, sizeof(status) / sizeof(status[0]),
         L"%zu unique native physical volumes", count);
+    set_status(state, status);
+}
+
+static void refresh_services(LsmWindowsUiState *state)
+{
+    if (!state || !state->services_list) return;
+    const ULONGLONG now = GetTickCount64();
+    if (now < state->services_refresh_after) return;
+    state->services_refresh_after = now + 5000ULL;
+    LsmWindowsServiceRow *rows = NULL;
+    size_t count = 0U;
+    if (!lsm_windows_services_collect(&rows, &count)) {
+        set_status(state, L"Services - native inventory unavailable; previous rows retained");
+        return;
+    }
+    HWND list = state->services_list;
+    SendMessageW(list, WM_SETREDRAW, FALSE, 0);
+    (void)SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
+    bool okay = true;
+    for (size_t i = 0U; i < count; ++i) {
+        LsmWindowsServiceRow *row = &rows[i];
+        LVITEMW item = {0};
+        item.mask = LVIF_TEXT;
+        item.iItem = (int)i;
+        item.pszText = row->name;
+        wchar_t pid[32];
+        if (row->pid) (void)swprintf(pid, 32U, L"%lu", (unsigned long)row->pid);
+        else lstrcpyW(pid, L"N/A");
+        if (SendMessageW(list, LVM_INSERTITEMW, 0, (LPARAM)&item) != (LRESULT)i ||
+            !set_filesystem_cell(list, (int)i, 1, row->display_name) ||
+            !set_filesystem_cell(list, (int)i, 2, (wchar_t *)lsm_windows_service_state(row->state)) ||
+            !set_filesystem_cell(list, (int)i, 3, pid) ||
+            !set_filesystem_cell(list, (int)i, 4, (wchar_t *)lsm_windows_service_start_type(row->start_type))) {
+            okay = false;
+            break;
+        }
+    }
+    free(rows);
+    if (!okay) (void)SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
+    SendMessageW(list, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(list, NULL, TRUE);
+    wchar_t status[160];
+    if (okay) (void)swprintf(status, 160U, L"%zu native Windows services", count);
+    else lstrcpyW(status, L"Services - unable to display complete inventory");
     set_status(state, status);
 }
 
@@ -2877,6 +2999,8 @@ static void refresh_active_page(LsmWindowsUiState *state)
         set_status(state, L"Overview - completed system samples");
     } else if (state->active_page == LSM_TAB_FILESYSTEMS) {
         refresh_filesystems(state);
+    } else if (state->active_page == LSM_TAB_SERVICES) {
+        refresh_services(state);
     }
     InvalidateRect(state->window, NULL, FALSE);
 }
@@ -2908,6 +3032,9 @@ static void show_page(LsmWindowsUiState *state, LsmTabIndex page)
         refresh_active_page(state);
     } else if (page == LSM_TAB_OVERVIEW) {
         set_status(state, L"Overview - starting native backends");
+        refresh_active_page(state);
+    } else if (page == LSM_TAB_SERVICES) {
+        state->services_refresh_after = 0U;
         refresh_active_page(state);
     } else if (page == LSM_TAB_FILESYSTEMS) {
         state->filesystem_generation = 0U;
@@ -3749,7 +3876,9 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous_instance,
         lstrcmpA(command_line, "--filesystems-qualification") == 0;
     const bool details_qualification = command_line &&
         lstrcmpA(command_line, "--details-qualification") == 0;
-    const bool startup_smoke = filesystem_qualification || details_qualification ||
+    const bool services_qualification = command_line &&
+        lstrcmpA(command_line, "--services-qualification") == 0;
+    const bool startup_smoke = filesystem_qualification || details_qualification || services_qualification ||
         (command_line && lstrcmpA(command_line, "--startup-smoke") == 0);
     if (startup_smoke)
         write_startup_smoke_status("entry\n");
@@ -3872,6 +4001,13 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous_instance,
         show_command == SW_HIDE ? SW_SHOWNORMAL : show_command);
     UpdateWindow(window);
 
+    if (services_qualification) {
+        const bool okay = qualify_services_page(state);
+        write_startup_smoke_status(okay ? "services_success\n" : "services_failed\n");
+        DestroyWindow(window);
+        if (!lsm_windows_process_runtime_abandoned(&state->process_runtime)) free(state);
+        return okay ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
     if (details_qualification) {
         const bool okay = qualify_details_page(state);
         write_startup_smoke_status(okay ? "details_success\n" : "details_failed\n");
