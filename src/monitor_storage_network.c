@@ -4,7 +4,7 @@
  * @brief Physical disks, partitions and network-interface collection.
  *
  * Device membership and mount identity come from system_sources.c. Network
- * traffic uses rtnetlink while block activity retains the kernel diskstats ABI.
+ * traffic uses rtnetlink while block activity uses identity-checked native sysfs statistics.
  *
  * @author Shannon Smith
  * @copyright Copyright (c) 2000-2026 Shannon Smith
@@ -264,71 +264,18 @@ static bool refresh_disks(LsmMonitor *monitor)
     return true;
 }
 
-static LsmDiskInfo *find_disk(LsmMonitor *monitor, const char *name)
-{
-    if (!monitor || !name) return NULL;
-    size_t low = 0U;
-    size_t high = monitor->disk_count;
-    while (low < high) {
-        const size_t middle = low + (high - low) / 2U;
-        const int order = strcmp(monitor->disks[middle].name, name);
-        if (order < 0)
-            low = middle + 1U;
-        else
-            high = middle;
-    }
-    return low < monitor->disk_count &&
-           strcmp(monitor->disks[low].name, name) == 0
-        ? &monitor->disks[low] : NULL;
-}
-
 static void update_disks(LsmMonitor *monitor, double elapsed)
 {
-    FILE *file = fopen("/proc/diskstats", "r");
-    if (!file) {
-        for (size_t index = 0U; index < monitor->disk_count; index++) {
-            LsmLinuxDiskState *state = find_disk_state(monitor, monitor->disks[index].name);
-            if (state) lsm_disk_accounting_update(
-                &monitor->disks[index], &state->accounting, NULL, elapsed);
-        }
-        return;
-    }
-    bool sampled[LSM_MAX_DISKS] = {false};
-    LsmDiskCounters snapshots[LSM_MAX_DISKS];
-    memset(snapshots, 0, sizeof(snapshots));
-    char line[512], name[64];
-    unsigned major=0, minor=0;
-    unsigned long long reads=0, read_merged=0, read_sectors=0, read_ms=0;
-    unsigned long long writes=0, write_merged=0, write_sectors=0, write_ms=0;
-    unsigned long long in_progress=0, io_ms=0, weighted_ms=0;
-    while (fgets(line, sizeof(line), file)) {
-        int count = sscanf(line, "%u %u %63s %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu",
-                           &major,&minor,name,&reads,&read_merged,&read_sectors,&read_ms,
-                           &writes,&write_merged,&write_sectors,&write_ms,&in_progress,&io_ms,&weighted_ms);
-        if (count < 14) continue;
-        LsmDiskInfo *disk = find_disk(monitor, name);
-        if (!disk) continue;
-        size_t index=(size_t)(disk-monitor->disks);
-        sampled[index]=true;
-        snapshots[index]=(LsmDiskCounters){
-            .read_operations=reads,.read_sectors=read_sectors,.read_ms=read_ms,
-            .write_operations=writes,.write_sectors=write_sectors,.write_ms=write_ms,
-            .in_progress_operations=in_progress,.io_ms=io_ms,.weighted_io_ms=weighted_ms
-        };
-    }
-    /* Do not short-circuit fclose on a read failure: a failed sample still
-     * owns the stream and must invalidate every incomplete counter baseline. */
-    const bool read_ok = ferror(file) == 0;
-    const bool close_ok = fclose(file) == 0;
-    const bool complete = read_ok && close_ok;
-    for (size_t index = 0U; index < monitor->disk_count; index++) {
-        LsmLinuxDiskState *state =
-            find_disk_state(monitor, monitor->disks[index].name);
-        if (state)
-            lsm_disk_accounting_update(
-                &monitor->disks[index], &state->accounting,
-                complete && sampled[index] ? &snapshots[index] : NULL,
-                elapsed);
+    for (size_t index = 0U; index < monitor->disk_count; ++index) {
+        LsmDiskInfo *disk = &monitor->disks[index];
+        LsmLinuxDiskState *state = find_disk_state(monitor, disk->name);
+        if (!state) continue;
+        LsmDiskCounters counters;
+        const bool valid = lsm_sources_read_block_counters(
+            monitor_system_sources(monitor), disk->name,
+            disk->instance_identity, &counters);
+        lsm_disk_accounting_update(disk, &state->accounting,
+                                   valid ? &counters : NULL, elapsed);
     }
 }
 

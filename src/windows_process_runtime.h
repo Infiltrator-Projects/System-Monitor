@@ -21,6 +21,17 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+/**
+ * Optional native scan provider invoked exclusively by the worker.
+ * @param [in] backend Worker-owned native process backend.
+ * @param [out] processes Complete allocated snapshot, or NULL on failure.
+ * @param [in] flags Requested enrichment flags.
+ * @param [in] context Caller-owned context valid until the worker stops.
+ * @return Number of records in the returned snapshot.
+ */
+typedef size_t (*LsmWindowsProcessScanProvider)(LsmProcessBackend *backend,
+    LsmProcessInfo **processes, unsigned flags, void *context);
+
 /** Native process worker ownership, synchronization and completed-snapshot state. */
 typedef struct {
     LsmProcessBackend *process_backend;
@@ -32,6 +43,10 @@ typedef struct {
     bool process_stop_requested;
     bool process_request_pending;
     unsigned process_requested_flags;
+    unsigned process_active_flags;
+    bool process_scan_in_progress;
+    LsmWindowsProcessScanProvider scan_provider;
+    void *scan_context;
     LsmProcessInfo *process_completed;
     size_t process_completed_count;
     bool process_completed_ready;
@@ -43,6 +58,17 @@ typedef struct {
  * @return true when a worker is available.
  */
 bool lsm_windows_process_runtime_start(LsmWindowsProcessRuntime *runtime);
+/**
+ * Start a worker with an explicitly supplied scan provider.
+ * The same scheduling, ownership, cancellation and result contracts apply
+ * as for the native default. Context must survive an abandoned worker.
+ * @param [in,out] runtime Process runtime to initialise.
+ * @param [in] provider Scan provider, or NULL for the native default.
+ * @param [in] context Optional caller-owned provider context.
+ * @return True if the configured worker is running.
+ */
+bool lsm_windows_process_runtime_start_with_scan(LsmWindowsProcessRuntime *runtime,
+    LsmWindowsProcessScanProvider provider, void *context);
 /**
  * Queue a process snapshot request without blocking the UI thread.
  * @param [in,out] runtime Process runtime receiving the request.

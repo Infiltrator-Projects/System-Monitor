@@ -21,6 +21,7 @@
 #include <string.h>
 #include <wchar.h>
 #include <tlhelp32.h>
+#include <psapi.h>
 
 #define REQUIRE(expression) do { \
     if (!(expression)) { \
@@ -495,6 +496,171 @@ static bool worker_contract(void)
         REQUIRE(!lsm_windows_process_runtime_available(runtime));
     }
     free(runtime);
+    return true;
+}
+
+/* The explicit provider holds the real worker inside an uncancellable
+ * native event wait. Stop must return within its deadline, retain ownership,
+ * refuse restart, and release all resources once the original thread exits. */
+typedef struct {
+    HANDLE entered, release;
+    volatile LONG calls;
+} WorkerFixture;
+
+static size_t blocked_worker_scan(LsmProcessBackend *backend,
+    LsmProcessInfo **processes, unsigned flags, void *context)
+{
+    WorkerFixture *fixture = context;
+    InterlockedIncrement(&fixture->calls);
+    SetEvent(fixture->entered);
+    if (WaitForSingleObject(fixture->release, 10000U) != WAIT_OBJECT_0) {
+        *processes = NULL;
+        return 0U;
+    }
+    (void)backend;
+    (void)flags;
+    *processes = calloc(1U, sizeof(**processes));
+    return 0U;
+}
+
+static bool worker_cancellation_contract(void)
+{
+    WorkerFixture fixture = {0};
+    fixture.entered = CreateEventW(NULL, TRUE, FALSE, NULL);
+    fixture.release = CreateEventW(NULL, TRUE, FALSE, NULL);
+    REQUIRE(fixture.entered && fixture.release);
+    LsmWindowsProcessRuntime runtime = {0};
+    DWORD handles_before = 0U, handles_after = 0U;
+    REQUIRE(GetProcessHandleCount(GetCurrentProcess(), &handles_before));
+    bool okay = lsm_windows_process_runtime_start_with_scan(
+        &runtime, blocked_worker_scan, &fixture) &&
+        WaitForSingleObject(fixture.entered, 8000U) == WAIT_OBJECT_0;
+    if (okay) {
+        lsm_windows_process_runtime_request(&runtime, LSM_PROCESS_SCAN_EXECUTABLE);
+        lsm_windows_process_runtime_request(&runtime, LSM_PROCESS_SCAN_NONE);
+        const ULONGLONG start = GetTickCount64();
+        const bool stopped = lsm_windows_process_runtime_stop(&runtime);
+        const ULONGLONG duration = GetTickCount64() - start;
+        okay = !stopped && duration < 2000U &&
+            lsm_windows_process_runtime_abandoned(&runtime) &&
+            !lsm_windows_process_runtime_start(&runtime) &&
+            InterlockedCompareExchange(&fixture.calls, 0, 0) == 1;
+    }
+    /* Request shutdown even if initial entry failed, before releasing the
+     * provider; otherwise the worker could return to an infinite idle wait. */
+    if (runtime.process_thread && !runtime.process_stop_requested)
+        (void)lsm_windows_process_runtime_stop(&runtime);
+    SetEvent(fixture.release);
+    /* The provider has a bounded wait; always reap before returning while
+     * its context and synchronization storage are still valid. */
+    if (runtime.process_thread)
+        (void)WaitForSingleObject(runtime.process_thread, INFINITE);
+    okay = lsm_windows_process_runtime_stop(&runtime) && okay;
+    okay = !lsm_windows_process_runtime_abandoned(&runtime) &&
+           !lsm_windows_process_runtime_available(&runtime) &&
+           GetProcessHandleCount(GetCurrentProcess(), &handles_after) &&
+           handles_before == handles_after && okay;
+    CloseHandle(fixture.entered);
+    CloseHandle(fixture.release);
+    REQUIRE(okay);
+    return true;
+}
+
+typedef struct {
+    SIZE_T private_bytes;
+    DWORD handles, threads;
+    uint64_t cpu_100ns;
+} WindowsWorkerResources;
+
+static bool windows_worker_resources(WindowsWorkerResources *out)
+{
+    memset(out, 0, sizeof(*out));
+    PROCESS_MEMORY_COUNTERS_EX memory = {0};
+    memory.cb = sizeof(memory);
+    FILETIME creation, exit_time, kernel, user;
+    if (!GetProcessMemoryInfo(GetCurrentProcess(),
+            (PROCESS_MEMORY_COUNTERS *)&memory, sizeof(memory)) ||
+        !GetProcessHandleCount(GetCurrentProcess(), &out->handles) ||
+        !GetProcessTimes(GetCurrentProcess(), &creation, &exit_time, &kernel, &user))
+        return false;
+    out->private_bytes = memory.PrivateUsage;
+    out->cpu_100ns = (((uint64_t)kernel.dwHighDateTime << 32U) | kernel.dwLowDateTime) +
+                     (((uint64_t)user.dwHighDateTime << 32U) | user.dwLowDateTime);
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0U);
+    if (snapshot == INVALID_HANDLE_VALUE) return false;
+    THREADENTRY32 entry = {0};
+    entry.dwSize = sizeof(entry);
+    bool okay = Thread32First(snapshot, &entry) != FALSE;
+    if (okay) {
+        do {
+            if (entry.th32OwnerProcessID == GetCurrentProcessId()) ++out->threads;
+            entry.dwSize = sizeof(entry);
+        } while (Thread32Next(snapshot, &entry));
+        okay = GetLastError() == ERROR_NO_MORE_FILES;
+    }
+    CloseHandle(snapshot);
+    return okay && out->threads > 0U;
+}
+
+static bool sustained_windows_sample(LsmWindowsProcessRuntime *runtime, unsigned index)
+{
+    const unsigned flags = index % 4U == 0U ? LSM_PROCESS_SCAN_EXECUTABLE :
+                           LSM_PROCESS_SCAN_NONE;
+    for (unsigned burst = 0U; burst < 50U; ++burst)
+        lsm_windows_process_runtime_request(runtime, flags);
+    LsmProcessInfo *rows = NULL;
+    size_t count = 0U;
+    const ULONGLONG deadline = GetTickCount64() + 4000ULL;
+    while (!lsm_windows_process_runtime_take(runtime, &rows, &count) &&
+           GetTickCount64() < deadline) Sleep(5U);
+    const bool okay = rows && count > 0U;
+    lsm_process_list_free(rows);
+    Sleep(50U);
+    return okay;
+}
+
+static bool sustained_windows_worker_contract(void)
+{
+    WindowsWorkerResources initial = {0}, baseline = {0}, peak = {0},
+        end = {0}, final = {0};
+    REQUIRE(windows_worker_resources(&initial));
+    LsmWindowsProcessRuntime *runtime = calloc(1U, sizeof(*runtime));
+    REQUIRE(runtime != NULL);
+    bool okay = lsm_windows_process_runtime_start(runtime);
+    for (unsigned i = 0U; okay && i < 12U; ++i)
+        okay = sustained_windows_sample(runtime, i);
+    okay = windows_worker_resources(&baseline) && okay;
+    peak = baseline;
+    const ULONGLONG start = GetTickCount64();
+    for (unsigned i = 0U; okay && i < 120U; ++i) {
+        WindowsWorkerResources current;
+        okay = sustained_windows_sample(runtime, i) &&
+               windows_worker_resources(&current);
+        if (okay) {
+            if (current.private_bytes > peak.private_bytes) peak.private_bytes = current.private_bytes;
+            if (current.handles > peak.handles) peak.handles = current.handles;
+            if (current.threads > peak.threads) peak.threads = current.threads;
+        }
+    }
+    const ULONGLONG wall = GetTickCount64() - start;
+    okay = windows_worker_resources(&end) && okay;
+    const bool stopped = lsm_windows_process_runtime_stop(runtime);
+    if (stopped) free(runtime);
+    okay = stopped && windows_worker_resources(&final) && okay;
+    printf("Windows worker resources: wall=%llu ms CPU=%llu ms private peak delta=%llu bytes handles peak=%lu threads peak=%lu final=%lu\n",
+        (unsigned long long)wall,
+        (unsigned long long)((end.cpu_100ns - baseline.cpu_100ns) / 10000U),
+        (unsigned long long)(peak.private_bytes - baseline.private_bytes),
+        (unsigned long)peak.handles, (unsigned long)peak.threads,
+        (unsigned long)final.threads);
+    REQUIRE(okay && wall >= 6000U && wall < 60000U &&
+            end.cpu_100ns >= baseline.cpu_100ns &&
+            end.cpu_100ns - baseline.cpu_100ns <= wall * 8000U &&
+            peak.private_bytes - baseline.private_bytes <= 64U * 1024U * 1024U &&
+            peak.handles <= baseline.handles + 8U &&
+            peak.threads <= baseline.threads + 1U &&
+            final.handles <= initial.handles + 2U &&
+            final.threads <= initial.threads);
     return true;
 }
 
@@ -1093,9 +1259,13 @@ int main(int argc, char **argv)
     }
     if (tree_leaf_thread) CloseHandle(tree_leaf_thread);
     if (tree_leaf) CloseHandle(tree_leaf);
+    const bool sustained = sustained_windows_worker_contract();
+    printf("%s: sustained native Windows worker CPU, memory, handles and threads\n", sustained ? "PASS" : "FAIL");
+    const bool cancellation = worker_cancellation_contract();
+    printf("%s: bounded uncancellable worker stop, retained ownership and native handle recovery\n", cancellation ? "PASS" : "FAIL");
     const bool workers = worker_contract();
     printf("%s: repeated worker lifetime\n", workers ? "PASS" : "FAIL");
     puts("NOT QUALIFIED: Windows App History retention/recording and presentation parity; Startup Apps approval and reversible controls; Users live-session termination and lifetime; Services permission and transition-failure recovery; Details full column/sort/filter parity; File Systems full mount parity and recovery.");
     puts("NOT QUALIFIED: Windows efficiency failure recovery, I/O policy and full tree edge cases.");
-    return app_history && native_history && startup_registry && startup_folder && sessions && services && service_actions && volumes && telemetry && processes && graceful && tree && workers ? EXIT_SUCCESS : EXIT_FAILURE;
+    return app_history && native_history && startup_registry && startup_folder && sessions && services && service_actions && volumes && telemetry && processes && graceful && tree && sustained && cancellation && workers ? EXIT_SUCCESS : EXIT_FAILURE;
 }

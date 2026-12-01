@@ -543,7 +543,7 @@ release: deb native-installer
 # New outcome-oriented qualification; link exactly the production objects,
 # excluding only the executable entry point. No substitute GTK headers.
 QUALIFICATION_OBJECTS := $(filter-out $(BUILD_DIR)/main.o,$(OBJECTS))
-.PHONY: qualification-check qualification-workers qualification-gui qualification-temporal
+.PHONY: qualification-check qualification-workers qualification-gui qualification-temporal qualification-network qualification-workers-sustained
 $(BUILD_DIR)/qualification-linux: support/tests/qualification_linux.c $(QUALIFICATION_OBJECTS) $(INFILTRATR_COMMON_ARCHIVE) $(FONT_STAMP)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_WARNINGS) -c $< -o $(BUILD_DIR)/qualification-linux.o
 	$(APP_LINKER) $(BUILD_DIR)/qualification-linux.o $(QUALIFICATION_OBJECTS) $(INFILTRATR_COMMON_ARCHIVE) $(LDFLAGS) $(LDLIBS) -o $@
@@ -555,3 +555,7 @@ qualification-gui: $(BUILD_DIR)/qualification-linux
 	timeout 90s xvfb-run -a -s '-screen 0 1024x768x24' ./$(BUILD_DIR)/qualification-linux --gui
 qualification-temporal: $(BUILD_DIR)/qualification-linux
 	timeout 90s ./$(BUILD_DIR)/qualification-linux --temporal
+qualification-network: $(BUILD_DIR)/qualification-linux
+	timeout 90s sudo unshare --mount --net --propagation private bash -ec 'mount -t sysfs -o ro,nosuid,nodev,noexec sysfs /sys; ip link add lsmqa0 address 02:00:00:00:00:11 type veth peer name lsmqa1 address 02:00:00:00:00:22; ip link set lsmqa0 up; ip link set lsmqa1 up; exec env ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 "$(abspath $(BUILD_DIR)/qualification-linux)" --network-workload'
+qualification-workers-sustained: $(BUILD_DIR)/qualification-linux
+	timeout 90s ./$(BUILD_DIR)/qualification-linux --workers-sustained

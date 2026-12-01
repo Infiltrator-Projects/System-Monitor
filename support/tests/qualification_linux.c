@@ -37,6 +37,15 @@
 #include <infiltratr/temporal_posix.h>
 
 #include <errno.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/sysmacros.h>
+#include <arpa/inet.h>
+#include <linux/if_packet.h>
+#include <net/if.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <math.h>
 #include <locale.h>
 #include <sched.h>
@@ -1239,6 +1248,117 @@ static bool scanner_contract(void)
     return true;
 }
 
+typedef struct {
+    atomic_uint calls;
+    atomic_bool released, fail, destroyed;
+    atomic_uint callbacks;
+} ScannerFixture;
+
+static size_t controlled_scanner_provider(LsmProcessBackend *backend,
+    LsmProcessInfo **rows, unsigned flags, void *context)
+{
+    ScannerFixture *fixture = context;
+    (void)atomic_fetch_add(&fixture->calls, 1U);
+    const double deadline = monotonic_seconds() + 10.0;
+    while (!atomic_load(&fixture->released) && monotonic_seconds() < deadline)
+        settle(5U);
+    if (!atomic_load(&fixture->released) || atomic_load(&fixture->fail)) {
+        *rows = NULL;
+        return 0U;
+    }
+    return lsm_process_scan(backend, rows, flags);
+}
+
+static void controlled_scanner_destroy(void *context)
+{
+    ScannerFixture *fixture = context;
+    atomic_store(&fixture->destroyed, true);
+}
+
+static void controlled_scanner_callback(void *context)
+{
+    ScannerFixture *fixture = context;
+    (void)atomic_fetch_add(&fixture->callbacks, 1U);
+}
+
+static bool wait_for_calls(ScannerFixture *fixture, unsigned calls)
+{
+    const double deadline = monotonic_seconds() + 8.0;
+    while (atomic_load(&fixture->calls) < calls && monotonic_seconds() < deadline)
+        settle(10U);
+    return atomic_load(&fixture->calls) >= calls;
+}
+
+static bool wait_for_scanner_destroy(ScannerFixture *fixture)
+{
+    const double deadline = monotonic_seconds() + 12.0;
+    while (!atomic_load(&fixture->destroyed) && monotonic_seconds() < deadline) {
+        while (g_main_context_pending(NULL))
+            (void)g_main_context_iteration(NULL, FALSE);
+        settle(10U);
+    }
+    return atomic_load(&fixture->destroyed);
+}
+
+/* Exercise the actual detached worker and GLib delivery ownership with a
+ * bounded provider fault. A static context remains valid even on failure. */
+static bool scanner_cancellation_contract(void)
+{
+    static ScannerFixture blocked;
+    LsmProcessScanner *scanner = lsm_process_scanner_create_with_provider(
+        controlled_scanner_provider, &blocked, controlled_scanner_destroy);
+    REQUIRE(scanner != NULL);
+    lsm_process_scanner_set_ready_callback(scanner, controlled_scanner_callback, &blocked);
+    const bool entered = wait_for_calls(&blocked, 1U);
+    const double started = monotonic_seconds();
+    lsm_process_scanner_destroy(scanner);
+    const double elapsed = monotonic_seconds() - started;
+    const bool owned = !atomic_load(&blocked.destroyed);
+    atomic_store(&blocked.released, true);
+    const bool released = wait_for_scanner_destroy(&blocked);
+    REQUIRE(entered && elapsed < 0.5 && owned && released &&
+            atomic_load(&blocked.callbacks) == 0U);
+
+    static ScannerFixture failure;
+    scanner = lsm_process_scanner_create_with_provider(
+        controlled_scanner_provider, &failure, controlled_scanner_destroy);
+    REQUIRE(scanner != NULL);
+    bool okay = wait_for_calls(&failure, 1U);
+    if (okay) {
+        /* The default first scan requests EXECUTABLE. Matching demand
+         * cancels a queued request for an obsolete enrichment mode. */
+        okay = lsm_process_scanner_request(scanner, LSM_PROCESS_SCAN_NONE) &&
+            lsm_process_scanner_request(scanner, LSM_PROCESS_SCAN_EXECUTABLE);
+    }
+    atomic_store(&failure.released, true);
+    LsmProcessInfo *rows = NULL;
+    size_t count = 0U;
+    const double deadline = monotonic_seconds() + 8.0;
+    while (okay && !lsm_process_scanner_take(scanner, &rows, &count) &&
+           monotonic_seconds() < deadline) settle(10U);
+    okay = okay && rows && count > 0U;
+    lsm_process_list_free(rows);
+    settle(100U);
+    okay = okay && atomic_load(&failure.calls) == 1U;
+    atomic_store(&failure.fail, true);
+    okay = lsm_process_scanner_request(scanner, LSM_PROCESS_SCAN_NONE) && okay;
+    okay = wait_for_calls(&failure, 2U) && okay;
+    settle(100U);
+    rows = NULL; count = 99U;
+    okay = !lsm_process_scanner_take(scanner, &rows, &count) &&
+        !rows && count == 0U && okay;
+    atomic_store(&failure.fail, false);
+    okay = lsm_process_scanner_request(scanner, LSM_PROCESS_SCAN_NONE) && okay;
+    const double recovery = monotonic_seconds() + 8.0;
+    while (okay && !lsm_process_scanner_take(scanner, &rows, &count) &&
+           monotonic_seconds() < recovery) settle(10U);
+    okay = okay && rows && count > 0U;
+    lsm_process_list_free(rows);
+    lsm_process_scanner_destroy(scanner);
+    REQUIRE(wait_for_scanner_destroy(&failure) && okay);
+    return true;
+}
+
 static void drain_gui(unsigned milliseconds)
 {
     const double deadline = monotonic_seconds() + (double)milliseconds / 1000.0;
@@ -2033,6 +2153,450 @@ static bool temporal_resource_contract(void)
     return true;
 }
 
+/* The oracle reads the kernel's independent /proc/diskstats view before
+ * and after the production sysfs sample; neither parser calls the other. */
+static bool independent_disk_sectors(const char *name, uint64_t *read_sectors,
+                                     uint64_t *write_sectors)
+{
+    FILE *stream = fopen("/proc/diskstats", "r");
+    if (!stream) return false;
+    char line[1024], device[64];
+    bool found = false;
+    while (fgets(line, sizeof(line), stream)) {
+        unsigned major_number, minor_number;
+        unsigned long long fields[7];
+        if (sscanf(line, "%u %u %63s %llu %llu %llu %llu %llu %llu %llu",
+            &major_number, &minor_number, device, &fields[0], &fields[1], &fields[2],
+            &fields[3], &fields[4], &fields[5], &fields[6]) != 10) continue;
+        if (strcmp(name, device) != 0) continue;
+        *read_sectors = (uint64_t)fields[2];
+        *write_sectors = (uint64_t)fields[6];
+        found = true;
+        break;
+    }
+    return fclose(stream) == 0 && found;
+}
+
+static bool native_disk_counter_contract(void)
+{
+    LsmSystemSources *sources = NULL;
+    REQUIRE(lsm_sources_init(&sources));
+    LsmBlockDeviceRecord records[LSM_MAX_DISKS] = {0};
+    size_t count = 0U;
+    REQUIRE(lsm_sources_list_block_devices_checked(sources, records, LSM_MAX_DISKS, &count));
+    REQUIRE(count > 0U);
+    for (size_t i = 0U; i < count; ++i) {
+        uint64_t rb = 0U, wb = 0U, ra = 0U, wa = 0U;
+        LsmDiskCounters counters = {0};
+        REQUIRE(records[i].instance_identity[0]);
+        REQUIRE(independent_disk_sectors(records[i].name, &rb, &wb));
+        REQUIRE(lsm_sources_read_block_counters(sources, records[i].name,
+            records[i].instance_identity, &counters));
+        REQUIRE(independent_disk_sectors(records[i].name, &ra, &wa));
+        REQUIRE(rb <= counters.read_sectors && counters.read_sectors <= ra);
+        REQUIRE(wb <= counters.write_sectors && counters.write_sectors <= wa);
+        REQUIRE(!lsm_sources_read_block_counters(sources, records[i].name,
+            "diskseq:invalid-test-identity", &counters));
+        REQUIRE(counters.read_sectors == 0U && counters.write_sectors == 0U);
+    }
+    lsm_sources_destroy(sources);
+    return true;
+}
+
+static bool disk_replacement_contract(void)
+{
+    char root[1024], block[1024], device[1024];
+    REQUIRE(path_for(root, sizeof(root), "disk-sys"));
+    REQUIRE(path_for(block, sizeof(block), "disk-sys/block"));
+    REQUIRE(path_for(device, sizeof(device), "disk-sys/block/sdz"));
+    REQUIRE(mkdir(root, 0700) == 0 && mkdir(block, 0700) == 0 &&
+            mkdir(device, 0700) == 0);
+    REQUIRE(write_fixture("disk-sys/block/sdz/diskseq", "100\n"));
+    REQUIRE(write_fixture("disk-sys/block/sdz/size", "4096\n"));
+    REQUIRE(write_fixture("disk-sys/block/sdz/stat", "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17\n"));
+    REQUIRE(setenv("LSM_SYSFS_ROOT", root, 1) == 0 &&
+            setenv("LSM_DEV_ROOT", root, 1) == 0);
+    LsmSystemSources *sources = NULL;
+    const bool initialised = lsm_sources_init(&sources);
+    REQUIRE(unsetenv("LSM_SYSFS_ROOT") == 0 && unsetenv("LSM_DEV_ROOT") == 0);
+    REQUIRE(initialised);
+    LsmBlockDeviceRecord row[1] = {0};
+    size_t count = 0U;
+    LsmDiskCounters counters = {0};
+    REQUIRE(lsm_sources_list_block_devices_checked(sources, row, 1U, &count));
+    REQUIRE(count == 1U && row[0].size_bytes == 2097152U &&
+            strcmp(row[0].instance_identity, "diskseq:100") == 0);
+    REQUIRE(lsm_sources_read_block_counters(sources, "sdz", row[0].instance_identity, &counters));
+    REQUIRE(counters.read_operations == 1U && counters.read_sectors == 3U &&
+            counters.read_ms == 4U && counters.write_operations == 5U &&
+            counters.write_sectors == 7U && counters.write_ms == 8U &&
+            counters.in_progress_operations == 9U && counters.io_ms == 10U &&
+            counters.weighted_io_ms == 11U);
+    LsmDiskInfo *disk = calloc(1U, sizeof(*disk));
+    REQUIRE(disk != NULL);
+    LsmDiskAccountingState state = {0};
+    lsm_disk_accounting_update(disk, &state, &counters, 1.0);
+    REQUIRE(isnan(disk->read_bytes_per_sec));
+    REQUIRE(write_fixture("disk-sys/block/sdz/stat", "2 2 13 4 6 6 27 8 0 20 21\n"));
+    REQUIRE(lsm_sources_read_block_counters(sources, "sdz", row[0].instance_identity, &counters));
+    lsm_disk_accounting_update(disk, &state, &counters, 1.0);
+    REQUIRE(approximately(disk->read_bytes_per_sec, 5120.0));
+    REQUIRE(approximately(disk->write_bytes_per_sec, 10240.0));
+    REQUIRE(write_fixture("disk-sys/block/sdz/diskseq", "101\n"));
+    REQUIRE(!lsm_sources_read_block_counters(sources, "sdz", row[0].instance_identity, &counters));
+    lsm_disk_accounting_update(disk, &state, NULL, 1.0);
+    REQUIRE(isnan(disk->read_bytes_per_sec));
+    REQUIRE(lsm_sources_list_block_devices_checked(sources, row, 1U, &count));
+    REQUIRE(count == 1U && strcmp(row[0].instance_identity, "diskseq:101") == 0);
+    REQUIRE(lsm_sources_read_block_counters(sources, "sdz", row[0].instance_identity, &counters));
+    lsm_disk_accounting_update(disk, &state, &counters, 1.0);
+    REQUIRE(isnan(disk->read_bytes_per_sec));
+    const char *invalid[] = {"1 2 3\n", "1 2 -3 4 5 6 7 8 9 10 11\n",
+        "1 2 18446744073709551616 4 5 6 7 8 9 10 11\n",
+        "1 2 3 4 5 6 7 8 9 10 11 invalid\n", "1 2 3 4 5 6 7 8 9 10 11"};
+    for (size_t i = 0U; i < sizeof(invalid)/sizeof(invalid[0]); ++i) {
+        REQUIRE(write_fixture("disk-sys/block/sdz/stat", invalid[i]));
+        REQUIRE(!lsm_sources_read_block_counters(sources, "sdz", row[0].instance_identity, &counters));
+        REQUIRE(counters.read_sectors == 0U && counters.write_sectors == 0U);
+    }
+    free(disk);
+    lsm_sources_destroy(sources);
+    return true;
+}
+
+/* Only run in the isolated veth namespace created by the qualification
+ * recipe. Send a bounded set of experimental Ethernet frames to the peer;
+ * no host interface, external network or DNS service is used. */
+static bool transfer_veth_frames(int tx, int rx, unsigned tx_index)
+{
+    struct timeval timeout = {.tv_sec = 2, .tv_usec = 0};
+    REQUIRE(setsockopt(rx, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
+    struct sockaddr_ll destination = {0};
+    destination.sll_family = AF_PACKET;
+    destination.sll_protocol = htons(0x88b5U);
+    destination.sll_ifindex = (int)tx_index;
+    destination.sll_halen = 6U;
+    const unsigned char peer_mac[] = {2, 0, 0, 0, 0, 0x22};
+    const unsigned char local_mac[] = {2, 0, 0, 0, 0, 0x11};
+    memcpy(destination.sll_addr, peer_mac, sizeof(peer_mac));
+    unsigned char frame[128] = {0}, received[128];
+    memcpy(frame, peer_mac, 6U);
+    memcpy(frame + 6U, local_mac, 6U);
+    frame[12] = 0x88U; frame[13] = 0xb5U;
+    for (unsigned i = 0U; i < 128U; ++i) {
+        frame[14] = (unsigned char)i;
+        REQUIRE(sendto(tx, frame, sizeof(frame), 0,
+            (const struct sockaddr *)&destination, sizeof(destination)) == (ssize_t)sizeof(frame));
+        REQUIRE(recv(rx, received, sizeof(received), 0) == (ssize_t)sizeof(received));
+        REQUIRE(memcmp(frame, received, sizeof(frame)) == 0);
+    }
+    return true;
+}
+
+static bool veth_counter_pair(LsmSystemSources *sources, const char *left, const char *right,
+                             LsmNetworkCounterRecord *tx, LsmNetworkCounterRecord *rx)
+{
+    LsmNetworkCounterRecord rows[LSM_MAX_NETS] = {0};
+    size_t count = 0U;
+    REQUIRE(lsm_sources_read_network_counters_checked(sources, rows, LSM_MAX_NETS, &count));
+    bool found_left = false, found_right = false;
+    for (size_t i = 0U; i < count; ++i) {
+        if (strcmp(rows[i].name, left) == 0) { *tx = rows[i]; found_left = true; }
+        if (strcmp(rows[i].name, right) == 0) { *rx = rows[i]; found_right = true; }
+    }
+    REQUIRE(count == 2U && found_left && found_right);
+    return true;
+}
+
+static bool native_veth_checks(LsmSystemSources *sources, int tx, int rx,
+                               int control, unsigned tx_index)
+{
+    REQUIRE(native_network_counter_oracle(sources));
+    LsmNetworkCounterRecord before_tx, before_rx, after_tx, after_rx;
+    REQUIRE(veth_counter_pair(sources, "lsmqa0", "lsmqa1", &before_tx, &before_rx));
+    uint64_t native_tx = 0U, native_rx = 0U;
+    REQUIRE(native_interface_value("lsmqa0", "statistics/tx_bytes", &native_tx));
+    REQUIRE(native_interface_value("lsmqa1", "statistics/rx_bytes", &native_rx));
+    REQUIRE(transfer_veth_frames(tx, rx, tx_index));
+    REQUIRE(veth_counter_pair(sources, "lsmqa0", "lsmqa1", &after_tx, &after_rx));
+    uint64_t final_tx = 0U, final_rx = 0U;
+    REQUIRE(native_interface_value("lsmqa0", "statistics/tx_bytes", &final_tx));
+    REQUIRE(native_interface_value("lsmqa1", "statistics/rx_bytes", &final_rx));
+    REQUIRE(final_tx >= native_tx + 128U * 128U && final_rx >= native_rx + 128U * 128U);
+    REQUIRE(after_tx.tx_bytes >= before_tx.tx_bytes + 128U * 128U &&
+            after_rx.rx_bytes >= before_rx.rx_bytes + 128U * 128U);
+    REQUIRE(after_tx.tx_bytes <= final_tx && after_rx.rx_bytes <= final_rx);
+    REQUIRE(strcmp(before_tx.instance_identity, after_tx.instance_identity) == 0 &&
+            strcmp(before_rx.instance_identity, after_rx.instance_identity) == 0);
+
+    /* Drain pre-existing events and require a quiet event socket before
+     * changing the isolated link. A permanent 'changed' fallback fails. */
+    bool quiet = false;
+    for (unsigned i = 0U; i < 20U && !quiet; ++i) {
+        quiet = !lsm_sources_network_topology_changed(sources);
+        if (!quiet) settle(50U);
+    }
+    REQUIRE(quiet);
+    struct ifreq request = {0};
+    strcpy(request.ifr_name, "lsmqa1");
+    REQUIRE(ioctl(control, SIOCGIFFLAGS, &request) == 0);
+    request.ifr_flags = (short)(request.ifr_flags & ~IFF_UP);
+    REQUIRE(ioctl(control, SIOCSIFFLAGS, &request) == 0);
+    strcpy(request.ifr_newname, "lsmqa2");
+    REQUIRE(ioctl(control, SIOCSIFNAME, &request) == 0);
+    memset(&request, 0, sizeof(request));
+    strcpy(request.ifr_name, "lsmqa2");
+    REQUIRE(ioctl(control, SIOCGIFFLAGS, &request) == 0);
+    request.ifr_flags = (short)(request.ifr_flags | IFF_UP);
+    REQUIRE(ioctl(control, SIOCSIFFLAGS, &request) == 0);
+    bool changed = false;
+    for (unsigned i = 0U; i < 20U && !changed; ++i) {
+        changed = lsm_sources_network_topology_changed(sources);
+        if (!changed) settle(50U);
+    }
+    REQUIRE(changed && if_nametoindex("lsmqa1") == 0U && if_nametoindex("lsmqa2") > 0U);
+    REQUIRE(veth_counter_pair(sources, "lsmqa0", "lsmqa2", &after_tx, &after_rx));
+    REQUIRE(strcmp(before_rx.instance_identity, after_rx.instance_identity) == 0);
+    REQUIRE(native_network_counter_oracle(sources));
+    return true;
+}
+
+static bool native_veth_contract(void)
+{
+    const unsigned tx_index = if_nametoindex("lsmqa0");
+    const unsigned rx_index = if_nametoindex("lsmqa1");
+    REQUIRE(tx_index > 0U && rx_index > 0U && tx_index != rx_index);
+    LsmSystemSources *sources = NULL;
+    REQUIRE(lsm_sources_init(&sources));
+    int tx = socket(AF_PACKET, SOCK_RAW | SOCK_CLOEXEC, htons(0x88b5U));
+    int rx = socket(AF_PACKET, SOCK_RAW | SOCK_CLOEXEC, htons(0x88b5U));
+    int control = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_ll address = {0};
+    address.sll_family = AF_PACKET;
+    address.sll_protocol = htons(0x88b5U);
+    address.sll_ifindex = (int)rx_index;
+    const bool okay = tx >= 0 && rx >= 0 && control >= 0 &&
+        bind(rx, (const struct sockaddr *)&address, sizeof(address)) == 0 &&
+        native_veth_checks(sources, tx, rx, control, tx_index);
+    if (tx >= 0) close(tx);
+    if (rx >= 0) close(rx);
+    if (control >= 0) close(control);
+    lsm_sources_destroy(sources);
+    return okay;
+}
+
+/* Resolve the workspace filesystem's actual kernel block identity. Test
+ * only a disposable regular file; never write a raw device or existing file. */
+static bool workspace_disk_name(char *name, size_t capacity)
+{
+    struct stat info;
+    if (stat(".", &info) != 0) return false;
+    char link[256];
+    const int written = snprintf(link, sizeof(link), "/sys/dev/block/%u:%u",
+                                 major(info.st_dev), minor(info.st_dev));
+    if (written <= 0 || (size_t)written >= sizeof(link)) return false;
+    char *resolved = realpath(link, NULL);
+    if (!resolved) return false;
+    char partition[1024];
+    const int n = snprintf(partition, sizeof(partition), "%s/partition", resolved);
+    bool okay = n > 0 && (size_t)n < sizeof(partition);
+    if (okay && access(partition, F_OK) == 0) {
+        char *slash = strrchr(resolved, '/');
+        if (!slash || slash == resolved) okay = false;
+        else *slash = '\0';
+    }
+    const char *base = strrchr(resolved, '/');
+    if (!base || !base[1] || strlen(base + 1) >= capacity) okay = false;
+    if (okay) strcpy(name, base + 1);
+    free(resolved);
+    return okay;
+}
+
+static bool disk_workload_checks(LsmSystemSources *sources,
+                                 const LsmBlockDeviceRecord *row,
+                                 int fd, const char *path, unsigned char *buffer)
+{
+    const size_t chunk = 1024U * 1024U;
+    const uint64_t sectors = 16U * chunk / 512U;
+    uint64_t before_read = 0U, before_write = 0U;
+    uint64_t after_read = 0U, after_write = 0U;
+    LsmDiskCounters before = {0}, after = {0};
+    REQUIRE(lsm_sources_read_block_counters(sources, row->name,
+                                            row->instance_identity, &before));
+    REQUIRE(independent_disk_sectors(row->name, &before_read, &before_write));
+    memset(buffer, 0x6d, chunk);
+    for (unsigned i = 0U; i < 16U; ++i)
+        REQUIRE(write(fd, buffer, chunk) == (ssize_t)chunk);
+    REQUIRE(fdatasync(fd) == 0);
+    int reader = open(path, O_RDONLY | O_DIRECT | O_CLOEXEC);
+    REQUIRE(reader >= 0);
+    bool okay = true;
+    for (unsigned i = 0U; i < 16U && okay; ++i) {
+        memset(buffer, 0, chunk);
+        okay = read(reader, buffer, chunk) == (ssize_t)chunk;
+        for (size_t j = 0U; okay && j < chunk; ++j)
+            okay = buffer[j] == 0x6d;
+    }
+    okay = close(reader) == 0 && okay;
+    REQUIRE(okay);
+    bool observed = false;
+    for (unsigned i = 0U; i < 40U && !observed; ++i) {
+        REQUIRE(independent_disk_sectors(row->name, &after_read, &after_write));
+        observed = after_read >= before_read + sectors &&
+                   after_write >= before_write + sectors;
+        if (!observed) settle(50U);
+    }
+    REQUIRE(observed);
+    REQUIRE(lsm_sources_read_block_counters(sources, row->name,
+                                            row->instance_identity, &after));
+    uint64_t final_read = 0U, final_write = 0U;
+    REQUIRE(independent_disk_sectors(row->name, &final_read, &final_write));
+    REQUIRE(after_read <= after.read_sectors && after.read_sectors <= final_read &&
+            after_write <= after.write_sectors && after.write_sectors <= final_write);
+    REQUIRE(after.read_sectors >= before.read_sectors + sectors &&
+            after.write_sectors >= before.write_sectors + sectors);
+    return true;
+}
+
+static bool native_disk_workload_contract(void)
+{
+    char name[64];
+    REQUIRE(workspace_disk_name(name, sizeof(name)));
+    LsmSystemSources *sources = NULL;
+    REQUIRE(lsm_sources_init(&sources));
+    LsmBlockDeviceRecord rows[LSM_MAX_DISKS] = {0};
+    size_t count = 0U;
+    const bool inventory = lsm_sources_list_block_devices_checked(
+        sources, rows, LSM_MAX_DISKS, &count);
+    const LsmBlockDeviceRecord *row = NULL;
+    for (size_t i = 0U; inventory && i < count; ++i)
+        if (strcmp(name, rows[i].name) == 0) row = &rows[i];
+    char path[] = ".system-monitor-io-qualification-XXXXXX";
+    int fd = row ? mkstemp(path) : -1;
+    void *buffer = NULL;
+    const bool allocated = fd >= 0 && posix_memalign(&buffer, 4096U, 1024U * 1024U) == 0;
+    bool okay = allocated && disk_workload_checks(sources, row, fd, path, buffer);
+    free(buffer);
+    if (fd >= 0) {
+        okay = close(fd) == 0 && okay;
+        okay = unlink(path) == 0 && okay;
+    }
+    lsm_sources_destroy(sources);
+    REQUIRE(okay);
+    return true;
+}
+
+typedef struct {
+    uint64_t rss_kib;
+    unsigned threads, descriptors;
+    double cpu_seconds;
+} NativeWorkerResources;
+
+static bool linux_worker_resources(NativeWorkerResources *out)
+{
+    memset(out, 0, sizeof(*out));
+    FILE *stream = fopen("/proc/self/status", "r");
+    if (!stream) return false;
+    char line[512];
+    bool rss = false, threads = false;
+    while (fgets(line, sizeof(line), stream)) {
+        unsigned long long kib = 0U;
+        unsigned count = 0U;
+        if (sscanf(line, "VmRSS: %llu kB", &kib) == 1) {
+            out->rss_kib = (uint64_t)kib; rss = true;
+        }
+        if (sscanf(line, "Threads: %u", &count) == 1) {
+            out->threads = count; threads = true;
+        }
+    }
+    const bool closed = fclose(stream) == 0;
+    DIR *directory = opendir("/proc/self/fd");
+    if (!directory) return false;
+    struct dirent *entry;
+    while ((entry = readdir(directory)) != NULL)
+        if (strcmp(entry->d_name, ".") != 0 && strcmp(entry->d_name, "..") != 0)
+            ++out->descriptors;
+    const bool dir_closed = closedir(directory) == 0;
+    struct timespec cpu;
+    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu) != 0) return false;
+    out->cpu_seconds = (double)cpu.tv_sec + (double)cpu.tv_nsec / 1e9;
+    return rss && threads && closed && dir_closed && out->descriptors > 0U;
+}
+
+static bool sustained_scanner_sample(LsmProcessScanner *scanner, unsigned index)
+{
+    const unsigned flags = index % 4U == 0U ? LSM_PROCESS_SCAN_EXECUTABLE :
+                           LSM_PROCESS_SCAN_NONE;
+    for (unsigned burst = 0U; burst < 50U; ++burst)
+        REQUIRE(lsm_process_scanner_request(scanner, flags));
+    LsmProcessInfo *rows = NULL;
+    size_t count = 0U;
+    const double deadline = monotonic_seconds() + 4.0;
+    while (!lsm_process_scanner_take(scanner, &rows, &count) &&
+           monotonic_seconds() < deadline) settle(5U);
+    const bool okay = rows && count > 0U;
+    lsm_process_list_free(rows);
+    REQUIRE(okay);
+    settle(50U);
+    return true;
+}
+
+/* Run in a fresh process to avoid attributing unrelated GTK, D-Bus or
+ * hardware-provider worker allocations to the process scanner. */
+static bool sustained_worker_contract(void)
+{
+    NativeWorkerResources initial, baseline, peak, final;
+    REQUIRE(linux_worker_resources(&initial));
+    LsmProcessScanner *scanner = lsm_process_scanner_create();
+    REQUIRE(scanner != NULL);
+    bool okay = true;
+    for (unsigned i = 0U; okay && i < 12U; ++i)
+        okay = sustained_scanner_sample(scanner, i);
+    okay = linux_worker_resources(&baseline) && okay;
+    peak = baseline;
+    const double start = monotonic_seconds();
+    for (unsigned i = 0U; okay && i < 120U; ++i) {
+        NativeWorkerResources current;
+        okay = sustained_scanner_sample(scanner, i) &&
+               linux_worker_resources(&current);
+        if (okay) {
+            if (current.rss_kib > peak.rss_kib) peak.rss_kib = current.rss_kib;
+            if (current.descriptors > peak.descriptors) peak.descriptors = current.descriptors;
+            if (current.threads > peak.threads) peak.threads = current.threads;
+        }
+    }
+    const double wall = monotonic_seconds() - start;
+    NativeWorkerResources end;
+    okay = linux_worker_resources(&end) && okay;
+    lsm_process_scanner_destroy(scanner);
+    const double deadline = monotonic_seconds() + 3.0;
+    do {
+        okay = linux_worker_resources(&final) && okay;
+        if (final.threads <= initial.threads) break;
+        settle(20U);
+    } while (monotonic_seconds() < deadline);
+    /* Sanitizer quarantine intentionally retains freed heap allocations.
+     * Keep a finite measured budget in each mode, not a skipped assertion. */
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+    const uint64_t rss_budget = 256U * 1024U;
+#else
+    const uint64_t rss_budget = 64U * 1024U;
+#endif
+    printf("Worker resources: wall=%.3fs CPU=%.3fs RSS peak delta=%llu KiB fd peak=%u threads peak=%u final=%u\n",
+        wall, end.cpu_seconds - baseline.cpu_seconds,
+        (unsigned long long)(peak.rss_kib - baseline.rss_kib),
+        peak.descriptors, peak.threads, final.threads);
+    REQUIRE(okay && wall >= 6.0 && wall < 60.0 &&
+            end.cpu_seconds >= baseline.cpu_seconds &&
+            end.cpu_seconds - baseline.cpu_seconds <= wall * 0.8 &&
+            peak.rss_kib - baseline.rss_kib <= rss_budget &&
+            peak.descriptors <= baseline.descriptors + 4U &&
+            peak.threads <= baseline.threads + 1U &&
+            final.descriptors <= initial.descriptors + 2U &&
+            final.threads <= initial.threads);
+    return true;
+}
+
 typedef bool (*Contract)(void);
 
 int main(int argc, char **argv)
@@ -2040,7 +2604,9 @@ int main(int argc, char **argv)
     const bool workers_only = argc == 2 && strcmp(argv[1], "--workers") == 0;
     const bool gui_only = argc == 2 && strcmp(argv[1], "--gui") == 0;
     const bool temporal_only = argc == 2 && strcmp(argv[1], "--temporal") == 0;
-    if (argc > 2 || (argc == 2 && !workers_only && !gui_only && !temporal_only)) return EXIT_FAILURE;
+    const bool network_only = argc == 2 && strcmp(argv[1], "--network-workload") == 0;
+    const bool sustained_only = argc == 2 && strcmp(argv[1], "--workers-sustained") == 0;
+    if (argc > 2 || (argc == 2 && !workers_only && !gui_only && !temporal_only && !network_only && !sustained_only)) return EXIT_FAILURE;
     char root[] = "/tmp/system-monitor-qualification-XXXXXX";
     if (!mkdtemp(root)) return EXIT_FAILURE;
     (void)snprintf(fixture_root, sizeof(fixture_root), "%s", root);
@@ -2049,6 +2615,16 @@ int main(int argc, char **argv)
         setenv("HOME", home, 1) != 0 || setenv("XDG_CONFIG_HOME", home, 1) != 0 ||
         setenv("XDG_CACHE_HOME", home, 1) != 0 || setenv("XDG_DATA_HOME", home, 1) != 0)
         return EXIT_FAILURE;
+    if (sustained_only) {
+        const bool okay = sustained_worker_contract();
+        printf("%s: sustained native Linux worker CPU, RSS, descriptor and thread bounds\n", okay ? "PASS" : "FAIL");
+        return okay ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    if (network_only) {
+        const bool okay = native_veth_contract();
+        printf("%s: isolated veth traffic, native counter bounds and link rename events\n", okay ? "PASS" : "FAIL");
+        return okay ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
     if (temporal_only) {
         const bool okay = temporal_resource_contract();
         printf("%s: independent native clock/calendar resources, civil offsets and duration\n",
@@ -2079,11 +2655,17 @@ int main(int argc, char **argv)
         {"Isolated native service and user-session D-Bus replies, actions, denial and cancellation", service_bus_contract},
         {"Exact CSV export, formula safety, native permissions and atomic failures", export_bytes_contract},
         {"Production history model reload, corrupt-row recovery and cumulative deltas", history_reload_contract},
-        {"PSI duplicate extensions, malformed records and native counter bounds", pressure_contract}
+        {"PSI duplicate extensions, malformed records and native counter bounds", pressure_contract},
+        {"Native disk sectors bracketed by independent procfs samples", native_disk_counter_contract},
+        {"Block replacement identity, malformed stats and baseline recovery", disk_replacement_contract},
+        {"Native synced write and direct-read workload on workspace block device", native_disk_workload_contract},
+        {"Deterministic scanner cancellation, coalescing and provider failure recovery", scanner_cancellation_contract}
     };
     unsigned failures = 0U, executed = 0U;
     for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        if (workers_only && i != 3U && i != 4U && i != 14U) continue;
+        if (workers_only && cases[i].run != filesystem_contract &&
+            cases[i].run != scanner_contract && cases[i].run != filesystem_namespace_contract &&
+            cases[i].run != scanner_cancellation_contract) continue;
         if (gui_only && i != 5U) continue;
         if (!workers_only && !gui_only && i == 5U) continue;
         const bool okay = cases[i].run();

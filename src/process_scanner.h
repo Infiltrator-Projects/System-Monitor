@@ -11,6 +11,7 @@
 #define SYSTEM_MONITOR_PROCESS_SCANNER_H
 
 #include "monitor_types.h"
+#include "process_backend.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -19,11 +20,42 @@ typedef struct LsmProcessScanner LsmProcessScanner;
 typedef void (*LsmProcessScannerReadyCallback)(void *user_data);
 
 /**
+ * Native scan provider invoked exclusively by the scanner thread.
+ * @param [in] backend Worker-owned native process backend.
+ * @param [out] rows Complete allocated snapshot, or NULL for failure.
+ * @param [in] flags Requested enrichment flags.
+ * @param [in] context Caller-provided context.
+ * @return Number of records in the snapshot.
+ */
+typedef size_t (*LsmProcessScannerProvider)(LsmProcessBackend *backend,
+    LsmProcessInfo **rows, unsigned flags, void *context);
+
+/**
+ * Final provider-context cleanup callback.
+ * @param [in,out] context Provider context whose ownership is ending.
+ */
+typedef void (*LsmProcessScannerContextDestroy)(void *context);
+
+/**
  * Create a detached scanner that exclusively owns its process backend.
  *
  * @return New scanner, or NULL when allocation/backend/thread creation fails.
  */
 LsmProcessScanner *lsm_process_scanner_create(void);
+
+/**
+ * Create a scanner with an explicitly supplied provider and context.
+ * Context ownership transfers on success; its finalizer runs only after
+ * the detached worker and queued deliveries release all references.
+ * On failure the caller retains ownership of the context.
+ * @param [in] provider Provider function, or NULL for the native default.
+ * @param [in] context Optional provider context.
+ * @param [in] destroy Optional final context cleanup function.
+ * @return Owned scanner, or NULL on failure.
+ */
+LsmProcessScanner *lsm_process_scanner_create_with_provider(
+    LsmProcessScannerProvider provider, void *context,
+    LsmProcessScannerContextDestroy destroy);
 
 /**
  * Arrange main-context delivery when a completed snapshot becomes available.

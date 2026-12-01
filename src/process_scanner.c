@@ -29,6 +29,9 @@ struct LsmProcessScanner {
     pthread_mutex_t mutex;
     pthread_cond_t condition;
     LsmProcessBackend *backend;
+    LsmProcessScannerProvider provider;
+    void *provider_context;
+    LsmProcessScannerContextDestroy provider_destroy;
     LsmProcessInfo *completed;
     size_t completed_count;
     unsigned requested_flags;
@@ -51,6 +54,7 @@ static void scanner_release(LsmProcessScanner *scanner)
         return;
     lsm_process_list_free(scanner->completed);
     lsm_process_backend_destroy(scanner->backend);
+    if (scanner->provider_destroy) scanner->provider_destroy(scanner->provider_context);
     (void)pthread_cond_destroy(&scanner->condition);
     (void)pthread_mutex_destroy(&scanner->mutex);
     free(scanner);
@@ -118,8 +122,9 @@ static void *scanner_thread_main(void *user_data)
         (void)pthread_mutex_unlock(&scanner->mutex);
 
         LsmProcessInfo *processes = NULL;
-        const size_t count = lsm_process_scan(
-            scanner->backend, &processes, flags);
+        const size_t count = scanner->provider
+            ? scanner->provider(scanner->backend, &processes, flags, scanner->provider_context)
+            : lsm_process_scan(scanner->backend, &processes, flags);
         const bool scan_succeeded = processes != NULL;
 
         bool dispatch_ready = false;
@@ -157,6 +162,13 @@ static void *scanner_thread_main(void *user_data)
 
 LsmProcessScanner *lsm_process_scanner_create(void)
 {
+    return lsm_process_scanner_create_with_provider(NULL, NULL, NULL);
+}
+
+LsmProcessScanner *lsm_process_scanner_create_with_provider(
+    LsmProcessScannerProvider provider, void *context,
+    LsmProcessScannerContextDestroy destroy)
+{
     LsmProcessScanner *scanner = calloc(1U, sizeof(*scanner));
     if (!scanner) return NULL;
     if (pthread_mutex_init(&scanner->mutex, NULL) != 0) {
@@ -176,6 +188,8 @@ LsmProcessScanner *lsm_process_scanner_create(void)
         return NULL;
     }
 
+    scanner->provider = provider;
+    scanner->provider_context = context;
     scanner->request_pending = true;
     scanner->requested_flags = LSM_PROCESS_SCAN_EXECUTABLE;
     atomic_init(&scanner->references, 2U);
@@ -196,6 +210,8 @@ LsmProcessScanner *lsm_process_scanner_create(void)
         scanner_release(scanner);
         return NULL;
     }
+    /* The caller reference prevents final release until this function returns. */
+    scanner->provider_destroy = destroy;
     return scanner;
 }
 

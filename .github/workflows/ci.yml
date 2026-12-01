@@ -27,7 +27,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             clang cmake doxygen g++ gcc git libc6-dev-i386 libgtk-3-dev libicu-dev \
-            linux-libc-dev:i386 make pkg-config xauth xvfb
+            linux-libc-dev:i386 make pkg-config xauth xvfb iproute2
 
       - name: Verify verification-toolchain contract
         shell: bash
@@ -111,6 +111,7 @@ jobs:
           ulimit -s 65536
           REQUIRE_I386=1 make check
           make qualification-temporal
+          make qualification-network qualification-workers-sustained
 
       - name: Execute memory and undefined-behaviour qualification
         run: |
@@ -118,7 +119,7 @@ jobs:
           make sanitizer-check
           ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
             make BUILD_DIR=build-qualification-asan ENABLE_LTO=0 CFLAGS='-O1 -g' \
-              CC='gcc -fsanitize=address,undefined -fno-omit-frame-pointer' qualification-temporal
+              CC='gcc -fsanitize=address,undefined -fno-omit-frame-pointer' qualification-temporal qualification-network qualification-workers-sustained
 
   linux-release:
     name: Build and qualify Linux release artifacts

@@ -19,6 +19,7 @@
 #include <stdint.h>
 
 #include "monitor_types.h"
+#include "disk_accounting.h"
 
 /** Opaque native-source context. */
 typedef struct LsmSystemSources LsmSystemSources;
@@ -112,6 +113,16 @@ void lsm_sources_destroy(LsmSystemSources *sources);
 bool lsm_sources_list_block_devices_checked(
     LsmSystemSources *sources, LsmBlockDeviceRecord *records,
     size_t capacity, size_t *out_count);
+/**
+ * Read a block device's native sysfs statistics with identity validation.
+ * @param [in] sources Native-source context.
+ * @param [in] name Kernel block-device basename.
+ * @param [in] expected_identity Identity from the retained inventory.
+ * @param [out] counters Receives complete counters, or zeroes on failure.
+ * @return True only when a valid sample belongs to the expected device.
+ */
+bool lsm_sources_read_block_counters(LsmSystemSources *sources,
+    const char *name, const char *expected_identity, LsmDiskCounters *counters);
 /**
  * Enumerate current mount records through the internal mountinfo parser.
  *

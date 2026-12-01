@@ -786,6 +786,56 @@ static void block_instance_identity(const char *root, const char *name,
     (void)snprintf(identity, identity_size, "name:%s", name);
 }
 
+/* A block-device name can be reused between topology refreshes. Bracket the
+ * native stat read with the same identity used in the retained inventory.
+ * An invalid sample must not extend the old device's accounting baseline. */
+bool lsm_sources_read_block_counters(LsmSystemSources *sources,
+    const char *name, const char *expected_identity, LsmDiskCounters *counters)
+{
+    if (!counters) return false;
+    memset(counters, 0, sizeof(*counters));
+    if (!sources || !name || !*name || strchr(name, '/') ||
+        strcmp(name, ".") == 0 || strcmp(name, "..") == 0 ||
+        !expected_identity || !*expected_identity) return false;
+    char root[LSM_PATH_LEN], device[LSM_PATH_LEN], path[LSM_PATH_LEN];
+    char identity[LSM_IDENTITY_LEN];
+    if (!lsm_join_path(root, sizeof(root), sources->sysfs_root, "/block") ||
+        !child_path(device, sizeof(device), root, name, "") ||
+        !directory_entry(device) ||
+        !child_path(path, sizeof(path), root, name, "/stat")) return false;
+    block_instance_identity(root, name, device, identity, sizeof(identity));
+    if (strcmp(identity, expected_identity) != 0) return false;
+    FILE *stream = fopen(path, "r");
+    if (!stream) return false;
+    char record[1024];
+    const bool read_ok = fgets(record, sizeof(record), stream) != NULL &&
+        strchr(record, '\n') != NULL && fgetc(stream) == EOF && !ferror(stream);
+    const bool close_ok = fclose(stream) == 0;
+    if (!read_ok || !close_ok) return false;
+    uint64_t fields[11] = {0};
+    const char *cursor = record;
+    size_t count = 0U;
+    while (*cursor) {
+        while (isspace((unsigned char)*cursor)) ++cursor;
+        if (!*cursor) break;
+        uint64_t value = 0U;
+        if (!isdigit((unsigned char)*cursor) ||
+            !lsm_parse_u64_token(&cursor, 10U, &value) ||
+            (*cursor && !isspace((unsigned char)*cursor))) return false;
+        if (count < 11U) fields[count] = value;
+        ++count;
+    }
+    if (count < 11U || !directory_entry(device)) return false;
+    block_instance_identity(root, name, device, identity, sizeof(identity));
+    if (strcmp(identity, expected_identity) != 0) return false;
+    *counters = (LsmDiskCounters){
+        .read_operations=fields[0], .read_sectors=fields[2], .read_ms=fields[3],
+        .write_operations=fields[4], .write_sectors=fields[6], .write_ms=fields[7],
+        .in_progress_operations=fields[8], .io_ms=fields[9], .weighted_io_ms=fields[10]
+    };
+    return true;
+}
+
 /* Block and mount inventory. Device-node ioctls are preferred for capacity;
  * sysfs remains the unprivileged identity and topology fallback. */
 bool lsm_sources_list_block_devices_checked(
