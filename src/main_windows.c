@@ -24,6 +24,7 @@
 #include "windows_volume_view.h"
 #include "windows_service_view.h"
 #include "windows_user_view.h"
+#include "windows_startup_view.h"
 
 #include <infiltratr/core.h>
 #include <infiltratr/design.h>
@@ -78,6 +79,9 @@ typedef struct {
     HWND details_list;
     HWND services_list;
     HWND users_list;
+    HWND startup_list;
+    ULONGLONG startup_refresh_after;
+    bool startup_inventory_current;
     ULONGLONG users_refresh_after;
     ULONGLONG services_refresh_after;
     uint64_t filesystem_generation;
@@ -144,6 +148,40 @@ static LRESULT CALLBACK lsm_windows_window_proc(
 static LRESULT CALLBACK lsm_windows_about_proc(
     HWND window, UINT message, WPARAM wparam, LPARAM lparam);
 static void show_page(LsmWindowsUiState *state, LsmTabIndex page);
+/* Observe the actual page's projection of a fresh native registration
+ * inventory. Backend qualification separately exercises independent registry
+ * and filesystem fixtures; an empty native inventory is a valid outcome. */
+static bool qualify_startup_page(LsmWindowsUiState *state)
+{
+    LsmWindowsStartupRow *rows = NULL;
+    size_t count = 0U;
+    if (!lsm_windows_startup_collect(&rows, &count)) return false;
+    show_page(state, LSM_TAB_STARTUP);
+    bool okay = state->startup_inventory_current &&
+                IsWindowVisible(state->startup_list) &&
+                !IsWindowVisible(state->process_list) &&
+                ListView_GetItemCount(state->startup_list) == (int)count;
+    for (size_t i = 0U; okay && i < count; ++i) {
+        wchar_t name[16385];
+        LVITEMW item = {0};
+        item.pszText = name;
+        item.cchTextMax = (int)(sizeof(name) / sizeof(name[0]));
+        (void)SendMessageW(state->startup_list, LVM_GETITEMTEXTW,
+                          (WPARAM)i, (LPARAM)&item);
+        if (wcscmp(name, rows[i].name[0] ? rows[i].name : L"(Default)") != 0) okay = false;
+        wchar_t origin[100];
+        item.iSubItem = 1;
+        item.pszText = origin;
+        item.cchTextMax = 100;
+        (void)SendMessageW(state->startup_list, LVM_GETITEMTEXTW,
+                          (WPARAM)i, (LPARAM)&item);
+        if (wcscmp(origin, lsm_windows_startup_source(rows[i].source)) != 0) okay = false;
+    }
+    lsm_windows_startup_free(rows, count);
+    show_page(state, LSM_TAB_PERFORMANCE);
+    return okay && !IsWindowVisible(state->startup_list);
+}
+
 /* The qualification runner may be a service with no signed-in user.
  * Compare the actual session identity and station to independent WTS
  * enumeration; never count a service session as an interactive user. */
@@ -2216,6 +2254,15 @@ static void paint_window(LsmWindowsUiState *state, HDC target)
                   subtitle, state->body_font, state->theme.palette.summary,
                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
+    else if (state->active_page == LSM_TAB_STARTUP) {
+        RECT title = {content.left, content.top, content.right, content.top + 40};
+        RECT subtitle = {content.left, content.top + 40, content.right, content.top + 68};
+        draw_text(dc, L"Startup Apps", title, state->title_font, state->theme.palette.heading,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        draw_text(dc, L"Native Run, RunOnce and Startup folder registrations; approval not inferred",
+                  subtitle, state->body_font, state->theme.palette.summary,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
     else
         draw_placeholder_page(state, dc, content);
 
@@ -2227,7 +2274,7 @@ static void apply_process_list_theme(LsmWindowsUiState *state)
 {
     if (!state) return;
     const HWND lists[] = {state->process_list, state->filesystem_list,
-                          state->details_list, state->services_list, state->users_list};
+                          state->details_list, state->services_list, state->users_list, state->startup_list};
     for (size_t i = 0U; i < sizeof(lists) / sizeof(lists[0]); ++i) {
         if (!lists[i]) continue;
         ListView_SetBkColor(lists[i], state->theme.palette.input);
@@ -2497,6 +2544,30 @@ static bool initialise_users_list(LsmWindowsUiState *state)
     return true;
 }
 
+static bool initialise_startup_list(LsmWindowsUiState *state)
+{
+    state->startup_list = CreateWindowExW(0U, WC_LISTVIEWW, L"",
+        WS_CHILD | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+        0, 0, 0, 0, state->window, NULL, state->instance, NULL);
+    if (!state->startup_list) return false;
+    SendMessageW(state->startup_list, WM_SETFONT, (WPARAM)state->body_font, TRUE);
+    SendMessageW(state->startup_list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0,
+                 LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    static const wchar_t *const headings[] = {L"Name", L"Source", L"Registration", L"Command / path"};
+    static const int widths[] = {230, 230, 150, 480};
+    for (int i = 0; i < 4; ++i) {
+        LVCOLUMNW column = {0};
+        column.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+        column.pszText = (wchar_t *)headings[i];
+        column.cx = widths[i];
+        column.iSubItem = i;
+        if (SendMessageW(state->startup_list, LVM_INSERTCOLUMNW,
+                         (WPARAM)i, (LPARAM)&column) < 0) return false;
+    }
+    apply_process_list_theme(state);
+    return true;
+}
+
 static bool create_children(LsmWindowsUiState *state)
 {
     if (!state || !state->window) return false;
@@ -2512,7 +2583,8 @@ static bool create_children(LsmWindowsUiState *state)
         (WPARAM)state->body_font, TRUE);
     initialise_process_list(state);
     return initialise_filesystem_list(state) && initialise_details_list(state) &&
-           initialise_services_list(state) && initialise_users_list(state);
+           initialise_services_list(state) && initialise_users_list(state) &&
+           initialise_startup_list(state);
 }
 
 static void layout_process_list(LsmWindowsUiState *state)
@@ -2543,6 +2615,9 @@ static void layout_process_list(LsmWindowsUiState *state)
     if (state->users_list)
         MoveWindow(state->users_list, content.left, top,
                    content.right - content.left, content.bottom - top, TRUE);
+    if (state->startup_list)
+        MoveWindow(state->startup_list, content.left, top,
+                   content.right - content.left, content.bottom - top, TRUE);
 }
 
 static void update_process_visibility(LsmWindowsUiState *state)
@@ -2564,6 +2639,9 @@ static void update_process_visibility(LsmWindowsUiState *state)
     if (state->users_list)
         ShowWindow(state->users_list,
             state->active_page == LSM_TAB_USERS ? SW_SHOW : SW_HIDE);
+    if (state->startup_list)
+        ShowWindow(state->startup_list,
+            state->active_page == LSM_TAB_STARTUP ? SW_SHOW : SW_HIDE);
 }
 
 static void list_view_set_text(HWND list, int row, int column,
@@ -2657,6 +2735,49 @@ static void refresh_filesystems(LsmWindowsUiState *state)
     if (count == 0U) lstrcpyW(status, L"File Systems - no mapped physical volumes reported");
     else (void)swprintf(status, sizeof(status) / sizeof(status[0]),
         L"%zu unique native physical volumes", count);
+    set_status(state, status);
+}
+
+static void refresh_startup(LsmWindowsUiState *state)
+{
+    if (!state || !state->startup_list) return;
+    const ULONGLONG now = GetTickCount64();
+    if (now < state->startup_refresh_after) return;
+    state->startup_refresh_after = now + 10000ULL;
+    state->startup_inventory_current = false;
+    LsmWindowsStartupRow *rows = NULL;
+    size_t count = 0U;
+    if (!lsm_windows_startup_collect(&rows, &count)) {
+        set_status(state, L"Startup Apps - inventory unavailable; previous registrations retained");
+        return;
+    }
+    HWND list = state->startup_list;
+    SendMessageW(list, WM_SETREDRAW, FALSE, 0);
+    (void)SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
+    bool okay = true;
+    for (size_t i = 0U; i < count; ++i) {
+        LsmWindowsStartupRow *row = &rows[i];
+        LVITEMW item = {0};
+        item.mask = LVIF_TEXT;
+        item.iItem = (int)i;
+        item.pszText = row->name[0] ? row->name : (wchar_t *)L"(Default)";
+        if (SendMessageW(list, LVM_INSERTITEMW, 0, (LPARAM)&item) != (LRESULT)i ||
+            !set_filesystem_cell(list, (int)i, 1, (wchar_t *)lsm_windows_startup_source(row->source)) ||
+            !set_filesystem_cell(list, (int)i, 2, (wchar_t *)L"Registered") ||
+            !set_filesystem_cell(list, (int)i, 3, row->command_available ? row->command : (wchar_t *)L"N/A")) {
+            okay = false;
+            break;
+        }
+    }
+    lsm_windows_startup_free(rows, count);
+    if (!okay) (void)SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
+    SendMessageW(list, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(list, NULL, TRUE);
+    state->startup_inventory_current = okay;
+    wchar_t status[160];
+    if (okay) (void)swprintf(status, 160U,
+        L"%zu startup registrations; effective approval state unavailable", count);
+    else lstrcpyW(status, L"Startup Apps - unable to display complete inventory");
     set_status(state, status);
 }
 
@@ -3180,6 +3301,8 @@ static void refresh_active_page(LsmWindowsUiState *state)
         refresh_services(state);
     } else if (state->active_page == LSM_TAB_USERS) {
         refresh_users(state);
+    } else if (state->active_page == LSM_TAB_STARTUP) {
+        refresh_startup(state);
     }
     InvalidateRect(state->window, NULL, FALSE);
 }
@@ -3211,6 +3334,9 @@ static void show_page(LsmWindowsUiState *state, LsmTabIndex page)
         refresh_active_page(state);
     } else if (page == LSM_TAB_OVERVIEW) {
         set_status(state, L"Overview - starting native backends");
+        refresh_active_page(state);
+    } else if (page == LSM_TAB_STARTUP) {
+        state->startup_refresh_after = 0U;
         refresh_active_page(state);
     } else if (page == LSM_TAB_USERS) {
         state->users_refresh_after = 0U;
@@ -3654,7 +3780,8 @@ static LRESULT CALLBACK lsm_windows_window_proc(
                 header->hwndFrom == state->filesystem_list ||
                 header->hwndFrom == state->details_list ||
                 header->hwndFrom == state->services_list ||
-                header->hwndFrom == state->users_list) {
+                header->hwndFrom == state->users_list ||
+                header->hwndFrom == state->startup_list) {
                 NMLVCUSTOMDRAW *custom = (NMLVCUSTOMDRAW *)lparam;
                 if (custom->nmcd.dwDrawStage == CDDS_PREPAINT)
                     return CDRF_NOTIFYITEMDRAW;
@@ -3684,6 +3811,8 @@ static LRESULT CALLBACK lsm_windows_window_proc(
             if (header->hwndFrom == services_header) list_header = services_header;
             HWND users_header = state->users_list ? ListView_GetHeader(state->users_list) : NULL;
             if (header->hwndFrom == users_header) list_header = users_header;
+            HWND startup_header = state->startup_list ? ListView_GetHeader(state->startup_list) : NULL;
+            if (header->hwndFrom == startup_header) list_header = startup_header;
             if (header->hwndFrom == list_header) {
                 NMCUSTOMDRAW *custom = (NMCUSTOMDRAW *)lparam;
                 if (custom->dwDrawStage == CDDS_PREPAINT)
@@ -4073,7 +4202,9 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous_instance,
         lstrcmpA(command_line, "--services-qualification") == 0;
     const bool users_qualification = command_line &&
         lstrcmpA(command_line, "--users-qualification") == 0;
-    const bool startup_smoke = filesystem_qualification || details_qualification || services_qualification || users_qualification ||
+    const bool startup_qualification = command_line &&
+        lstrcmpA(command_line, "--startup-apps-qualification") == 0;
+    const bool startup_smoke = filesystem_qualification || details_qualification || services_qualification || users_qualification || startup_qualification ||
         (command_line && lstrcmpA(command_line, "--startup-smoke") == 0);
     if (startup_smoke)
         write_startup_smoke_status("entry\n");
@@ -4196,6 +4327,13 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous_instance,
         show_command == SW_HIDE ? SW_SHOWNORMAL : show_command);
     UpdateWindow(window);
 
+    if (startup_qualification) {
+        const bool okay = qualify_startup_page(state);
+        write_startup_smoke_status(okay ? "startup_apps_success\n" : "startup_apps_failed\n");
+        DestroyWindow(window);
+        if (!lsm_windows_process_runtime_abandoned(&state->process_runtime)) free(state);
+        return okay ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
     if (users_qualification) {
         const bool okay = qualify_users_page(state);
         write_startup_smoke_status(okay ? "users_success\n" : "users_failed\n");

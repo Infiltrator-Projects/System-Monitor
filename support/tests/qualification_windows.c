@@ -12,6 +12,7 @@
 #include "windows_volume_view.h"
 #include "windows_service_view.h"
 #include "windows_user_view.h"
+#include "windows_startup_view.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -749,6 +750,101 @@ static bool session_inventory_contract(void)
     return true;
 }
 
+/* The registry fixture deliberately lives outside every real autostart
+ * location. Native Windows registry APIs write the evidence consumed by
+ * the production discovery path, including nonterminated values. */
+static bool startup_registry_checks(const wchar_t *key)
+{
+    LsmWindowsStartupRow *rows = NULL;
+    size_t count = 0U;
+    REQUIRE(lsm_windows_startup_collect_registry(HKEY_CURRENT_USER, key, 0U,
+        LSM_WINDOWS_STARTUP_USER_RUN, &rows, &count));
+    REQUIRE(rows != NULL && count == 3U);
+    bool exact = false, expanded = false, invalid = false;
+    for (size_t i = 0U; i < count; ++i) {
+        REQUIRE(rows[i].source == LSM_WINDOWS_STARTUP_USER_RUN);
+        if (wcscmp(rows[i].name, L"Unicode \x00e9") == 0)
+            exact = rows[i].command_available &&
+                    wcscmp(rows[i].command, L"\"C:\\Program Files\\fixture.exe\" --test") == 0;
+        else if (wcscmp(rows[i].name, L"Expandable") == 0)
+            expanded = rows[i].command_available &&
+                       wcscmp(rows[i].command, L"%SystemRoot%\\fixture.exe") == 0;
+        else if (wcscmp(rows[i].name, L"Malformed") == 0)
+            invalid = !rows[i].command_available && !rows[i].command[0];
+    }
+    lsm_windows_startup_free(rows, count);
+    REQUIRE(exact && expanded && invalid);
+    return true;
+}
+
+static bool startup_registry_contract(void)
+{
+    wchar_t key[160];
+    REQUIRE(swprintf(key, 160U, L"Software\\SystemMonitorQualification_%lu_%llu",
+        (unsigned long)GetCurrentProcessId(), (unsigned long long)GetTickCount64()) > 0);
+    HKEY fixture = NULL;
+    REQUIRE(RegCreateKeyExW(HKEY_CURRENT_USER, key, 0U, NULL, REG_OPTION_NON_VOLATILE,
+        KEY_SET_VALUE | KEY_QUERY_VALUE, NULL, &fixture, NULL) == ERROR_SUCCESS);
+    static const wchar_t exact[] = L"\"C:\\Program Files\\fixture.exe\" --test";
+    static const wchar_t expanded[] = L"%SystemRoot%\\fixture.exe";
+    static const wchar_t malformed[] = {L'x', L'y'};
+    const DWORD other = 9U;
+    const bool prepared =
+        RegSetValueExW(fixture, L"Unicode \x00e9", 0U, REG_SZ,
+            (const BYTE *)exact, (DWORD)sizeof(exact)) == ERROR_SUCCESS &&
+        RegSetValueExW(fixture, L"Expandable", 0U, REG_EXPAND_SZ,
+            (const BYTE *)expanded, (DWORD)sizeof(expanded)) == ERROR_SUCCESS &&
+        RegSetValueExW(fixture, L"Malformed", 0U, REG_SZ,
+            (const BYTE *)malformed, (DWORD)sizeof(malformed)) == ERROR_SUCCESS &&
+        RegSetValueExW(fixture, L"Not a command", 0U, REG_DWORD,
+            (const BYTE *)&other, (DWORD)sizeof(other)) == ERROR_SUCCESS;
+    RegCloseKey(fixture);
+    const bool okay = prepared && startup_registry_checks(key);
+    const bool removed = RegDeleteTreeW(HKEY_CURRENT_USER, key) == ERROR_SUCCESS;
+    REQUIRE(okay && removed);
+    LsmWindowsStartupRow *rows = NULL;
+    size_t count = 99U;
+    REQUIRE(lsm_windows_startup_collect_registry(HKEY_CURRENT_USER, key, 0U,
+        LSM_WINDOWS_STARTUP_USER_RUN, &rows, &count));
+    REQUIRE(!rows && count == 0U);
+    return true;
+}
+
+static bool startup_folder_contract(void)
+{
+    wchar_t root[MAX_PATH], directory[MAX_PATH], link[MAX_PATH], ini[MAX_PATH];
+    const DWORD length = GetTempPathW(MAX_PATH, root);
+    REQUIRE(length > 0U && length < MAX_PATH);
+    REQUIRE(GetTempFileNameW(root, L"lsm", 0U, directory) != 0U);
+    REQUIRE(DeleteFileW(directory) && CreateDirectoryW(directory, NULL));
+    bool okay = false;
+    const int a = swprintf(link, MAX_PATH, L"%ls\\fixture.lnk", directory);
+    const int b = swprintf(ini, MAX_PATH, L"%ls\\desktop.ini", directory);
+    if (a > 0 && a < MAX_PATH && b > 0 && b < MAX_PATH) {
+        HANDLE first = CreateFileW(link, GENERIC_WRITE, 0U, NULL, CREATE_NEW,
+                                  FILE_ATTRIBUTE_NORMAL, NULL);
+        HANDLE second = CreateFileW(ini, GENERIC_WRITE, 0U, NULL, CREATE_NEW,
+                                   FILE_ATTRIBUTE_NORMAL, NULL);
+        if (first != INVALID_HANDLE_VALUE) CloseHandle(first);
+        if (second != INVALID_HANDLE_VALUE) CloseHandle(second);
+        if (first != INVALID_HANDLE_VALUE && second != INVALID_HANDLE_VALUE) {
+            LsmWindowsStartupRow *rows = NULL;
+            size_t count = 0U;
+            if (lsm_windows_startup_collect_directory(directory,
+                LSM_WINDOWS_STARTUP_USER_FOLDER, &rows, &count)) {
+                okay = count == 1U && rows[0].command_available &&
+                    wcscmp(rows[0].name, L"fixture.lnk") == 0 &&
+                    wcscmp(rows[0].command, link) == 0;
+                lsm_windows_startup_free(rows, count);
+            }
+        }
+        (void)DeleteFileW(link);
+        (void)DeleteFileW(ini);
+    }
+    REQUIRE(RemoveDirectoryW(directory) && okay);
+    return true;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--disposable-service") == 0)
@@ -762,6 +858,10 @@ int main(int argc, char **argv)
     if (argc == 2 && strcmp(argv[1], "--disposable-tree") == 0)
         return disposable_tree_main();
     if (argc != 1) return EXIT_FAILURE;
+    const bool startup_registry = startup_registry_contract();
+    const bool startup_folder = startup_folder_contract();
+    printf("%s: native startup registry string and Startup folder discovery\n",
+           startup_registry && startup_folder ? "PASS" : "FAIL");
     const bool sessions = session_inventory_contract();
     printf("%s: native WTS session identities and account availability\n", sessions ? "PASS" : "FAIL");
     const bool services = service_inventory_contract();
@@ -814,7 +914,7 @@ int main(int argc, char **argv)
     if (tree_leaf) CloseHandle(tree_leaf);
     const bool workers = worker_contract();
     printf("%s: repeated worker lifetime\n", workers ? "PASS" : "FAIL");
-    puts("NOT QUALIFIED: Windows App History, Startup Apps; Users live-session termination and lifetime; Services permission and transition-failure recovery; Details full column/sort/filter parity; File Systems full mount parity and recovery.");
+    puts("NOT QUALIFIED: Windows App History; Startup Apps approval and reversible controls; Users live-session termination and lifetime; Services permission and transition-failure recovery; Details full column/sort/filter parity; File Systems full mount parity and recovery.");
     puts("NOT QUALIFIED: Windows efficiency failure recovery, I/O policy and full tree edge cases.");
-    return sessions && services && service_actions && volumes && telemetry && processes && graceful && tree && workers ? EXIT_SUCCESS : EXIT_FAILURE;
+    return startup_registry && startup_folder && sessions && services && service_actions && volumes && telemetry && processes && graceful && tree && workers ? EXIT_SUCCESS : EXIT_FAILURE;
 }
