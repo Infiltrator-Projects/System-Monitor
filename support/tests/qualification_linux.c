@@ -7,6 +7,8 @@
  * @license GPL-3.0-or-later
  */
 #include "app.h"
+#include "app_internal.h"
+#include "history.h"
 #include "application_catalog.h"
 #include "app_presentation_context.h"
 #include "cpu_accounting.h"
@@ -1576,6 +1578,118 @@ static bool export_bytes_contract(void)
     return true;
 }
 
+
+/* Reload the actual production history model and publish its normalized
+ * result. The oracle compares on-disk records, not private hash values. */
+static bool history_reload_contract(void)
+{
+    char directory[1024], path[1024];
+    REQUIRE(path_for(directory, sizeof(directory), "history-model"));
+    REQUIRE(path_for(path, sizeof(path), "history-model/app-history.tsv"));
+    REQUIRE(mkdir(directory, 0700) == 0);
+    const char alpha[] = "a|/bin/a\tAlpha\tuser\t/bin/a\t12.500000\t30.250000\t123\t456\t789\t100\t200";
+    const char beta[] = "b|/bin/b\tBeta\tuser\t/bin/b\t2.000000\t3.000000\t4\t5\t6\t100\t200";
+    const char gamma[] = "c|/bin/c\tGamma\tuser\t/bin/c\t0.000000\t0.000000\t0\t0\t0\t100\t200";
+    GString *seed = g_string_new("# System-Monitor App History v1\n");
+    REQUIRE(seed != NULL);
+    g_string_append_printf(seed, "%s\n", alpha);
+    g_string_append(seed,
+        "a|/bin/a\tOld alpha\tuser\t/bin/a\t1\t2\t3\t4\t5\t80\t90\n");
+    g_string_append(seed, "\tEmpty identity\tuser\t/bin/invalid\t1\t2\t3\t4\t5\t1\t2\n");
+    const char binary[] = "binary\tBad\tuser\t/bin/bad\t1\t2\t3\t4\t5\t1\t2\0junk\n";
+    g_string_append_len(seed, binary, (gssize)(sizeof(binary) - 1U));
+    g_string_append_printf(seed, "%s\r\n", beta);
+    for (size_t i = 0U; i < 17000U; ++i) g_string_append_c(seed, 'x');
+    g_string_append_c(seed, '\n');
+    g_string_append_printf(seed, "%s\n", gamma);
+    g_string_append(seed, "bad-number\tBad\tuser\t/bin/bad\tnan\t2\t3\t4\t5\t1\t2\n");
+    g_string_append(seed, "torn\tTorn\tuser\t/bin/torn\t1\t2\t3\t4\t5\t1\t2");
+    const bool seeded = g_file_set_contents(path, seed->str, (gssize)seed->len, NULL);
+    g_string_free(seed, TRUE);
+    REQUIRE(seeded);
+
+    LsmApp *app = lsm_app_create();
+    REQUIRE(app != NULL);
+    const int directory_length = snprintf(app->paths.config_dir,
+        sizeof(app->paths.config_dir), "%s", directory);
+    REQUIRE(directory_length > 0 &&
+            (size_t)directory_length < sizeof(app->paths.config_dir));
+    const LsmProcessInfo no_rows = {0};
+    lsm_app_history_ingest(app, &no_rows, 0U);
+    lsm_history_save(app);
+    lsm_history_destroy(app);
+    lsm_app_free(app);
+
+    char *contents = NULL;
+    REQUIRE(g_file_get_contents(path, &contents, NULL, NULL));
+    gchar **lines = g_strsplit(contents, "\n", -1);
+    bool found_alpha = false, found_beta = false, found_gamma = false;
+    bool canonical = g_strv_length(lines) == 5U &&
+        strcmp(lines[0], "# System-Monitor App History v1") == 0 &&
+        lines[4][0] == '\0';
+    if (canonical) {
+        for (size_t i = 1U; i < 4U; ++i) {
+            if (strcmp(lines[i], alpha) == 0) found_alpha = true;
+            else if (strcmp(lines[i], beta) == 0) found_beta = true;
+            else if (strcmp(lines[i], gamma) == 0) found_gamma = true;
+            else canonical = false;
+        }
+    }
+    g_strfreev(lines);
+    g_free(contents);
+    REQUIRE(canonical && found_alpha && found_beta && found_gamma);
+
+    /* A separate application lifetime must reload the durable values and
+     * add only the new native instance's counter deltas. */
+    app = lsm_app_create();
+    REQUIRE(app != NULL);
+    const int length = snprintf(app->paths.config_dir,
+        sizeof(app->paths.config_dir), "%s", directory);
+    REQUIRE(length > 0 && (size_t)length < sizeof(app->paths.config_dir));
+    LsmProcessInfo process = {.pid = 42U, .instance_id = 1234U,
+        .account_identity = "a", .executable = "/bin/a", .name = "Alpha",
+        .user = "user", .cpu_time_nanoseconds = 10000000000ULL,
+        .read_bytes = 100U, .write_bytes = 200U, .rss_bytes = 500U,
+        .io_totals_available = true};
+    lsm_app_history_ingest(app, &process, 1U);
+    process.cpu_time_nanoseconds += 2000000000ULL;
+    process.read_bytes += 17U;
+    process.write_bytes += 23U;
+    process.rss_bytes = 1000U;
+    lsm_app_history_ingest(app, &process, 1U);
+    lsm_history_save(app);
+    lsm_history_destroy(app);
+    lsm_app_free(app);
+    REQUIRE(g_file_get_contents(path, &contents, NULL, NULL));
+    lines = g_strsplit(contents, "\n", -1);
+    bool accumulated = false;
+    found_beta = false;
+    found_gamma = false;
+    canonical = g_strv_length(lines) == 5U;
+    if (canonical) {
+        for (size_t i = 1U; i < 4U; ++i) {
+            if (strcmp(lines[i], beta) == 0) found_beta = true;
+            else if (strcmp(lines[i], gamma) == 0) found_gamma = true;
+            else {
+                gchar **fields = g_strsplit(lines[i], "\t", -1);
+                if (g_strv_length(fields) == 11U &&
+                    strcmp(fields[0], "a|/bin/a") == 0 &&
+                    strcmp(fields[4], "14.500000") == 0 &&
+                    strcmp(fields[6], "140") == 0 &&
+                    strcmp(fields[7], "479") == 0 &&
+                    strcmp(fields[8], "1000") == 0 &&
+                    strcmp(fields[9], "100") == 0) accumulated = true;
+                else canonical = false;
+                g_strfreev(fields);
+            }
+        }
+    }
+    g_strfreev(lines);
+    g_free(contents);
+    REQUIRE(canonical && accumulated && found_beta && found_gamma);
+    return true;
+}
+
 typedef bool (*Contract)(void);
 
 int main(int argc, char **argv)
@@ -1613,7 +1727,8 @@ int main(int argc, char **argv)
         {"Recording import corruption and history atomic failure preservation", persistence_failure_contract},
         {"Native network identity and bracketed sysfs byte-counter oracle", native_network_counter_contract},
         {"Isolated native service D-Bus replies, actions, denial and cancellation", service_bus_contract},
-        {"Exact CSV export, formula safety, native permissions and atomic failures", export_bytes_contract}
+        {"Exact CSV export, formula safety, native permissions and atomic failures", export_bytes_contract},
+        {"Production history model reload, corrupt-row recovery and cumulative deltas", history_reload_contract}
     };
     unsigned failures = 0U, executed = 0U;
     for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {

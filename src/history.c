@@ -137,12 +137,10 @@ static int history_entry_recency_compare(const LsmHistoryEntry *left,
     return strcmp(left->key, right->key);
 }
 
-static const char *history_oldest_key(const LsmApp *app,
+static const char *history_oldest_key(GHashTable *entries, guint count,
                                       unsigned protected_generation)
 {
-    if (!app || !app->history.app_history ||
-        app->history.history_entry_count == 0U)
-        return NULL;
+    if (!entries || count == 0U) return NULL;
 
     GHashTableIter iterator;
     gpointer key = NULL;
@@ -150,7 +148,7 @@ static const char *history_oldest_key(const LsmApp *app,
     const LsmHistoryEntry *oldest_entry = NULL;
     const char *oldest_key = NULL;
 
-    g_hash_table_iter_init(&iterator, app->history.app_history);
+    g_hash_table_iter_init(&iterator, entries);
     while (g_hash_table_iter_next(&iterator, &key, &value)) {
         const LsmHistoryEntry *entry = value;
         if (protected_generation != 0U &&
@@ -168,8 +166,10 @@ static const char *history_oldest_key(const LsmApp *app,
 static gboolean history_remove_oldest(LsmApp *app,
                                       unsigned protected_generation)
 {
-    const char *oldest_key =
-        history_oldest_key(app, protected_generation);
+    if (!app) return FALSE;
+    const char *oldest_key = history_oldest_key(
+        app->history.app_history, app->history.history_entry_count,
+        protected_generation);
     if (!oldest_key ||
         !g_hash_table_remove(app->history.app_history, oldest_key))
         return FALSE;
@@ -366,11 +366,12 @@ static LsmHistorySaveRequest *history_save_request_create(LsmApp *app)
  * format. The loader uses that signal to mark history dirty so malformed or
  * superseded pre-release rows are removed on the next durable rewrite.
  */
-static gboolean history_load_record(LsmApp *app, char *line)
+static gboolean history_load_record(GHashTable *entries, guint *count,
+                                    char *line)
 {
-    if (!app || !line || !*line || *line == '#') return FALSE;
+    if (!entries || !count || !line || !*line || *line == '#') return FALSE;
     gchar **fields = g_strsplit(line, "\t", 11);
-    if (g_strv_length(fields) < 11) {
+    if (g_strv_length(fields) != 11 || !fields[0][0]) {
         g_strfreev(fields);
         return TRUE;
     }
@@ -409,13 +410,25 @@ static gboolean history_load_record(LsmApp *app, char *line)
     entry->last_seen = last_seen;
 
     gboolean truncated = FALSE;
-    const gboolean existed = g_hash_table_contains(
-        app->history.app_history, entry->key);
+    const LsmHistoryEntry *previous = g_hash_table_lookup(
+        entries, entry->key);
+    const gboolean existed = previous != NULL;
+    /* Canonical files contain one record per identity. Preserve the newest
+     * complete observation if duplicate rows were introduced by corruption;
+     * never let an older trailing row replace a newer durable total. */
+    if (previous) {
+        truncated = TRUE;
+        if (history_entry_recency_compare(entry, previous) <= 0) {
+            history_entry_free(entry);
+            g_strfreev(fields);
+            return TRUE;
+        }
+    }
     if (!existed &&
-        app->history.history_entry_count >= LSM_HISTORY_MAX_ENTRIES) {
-        const char *oldest_key = history_oldest_key(app, 0U);
+        (*count) >= LSM_HISTORY_MAX_ENTRIES) {
+        const char *oldest_key = history_oldest_key(entries, *count, 0U);
         LsmHistoryEntry *oldest = oldest_key
-            ? g_hash_table_lookup(app->history.app_history, oldest_key)
+            ? g_hash_table_lookup(entries, oldest_key)
             : NULL;
         if (!oldest ||
             history_entry_recency_compare(entry, oldest) <= 0) {
@@ -423,17 +436,18 @@ static gboolean history_load_record(LsmApp *app, char *line)
             g_strfreev(fields);
             return TRUE;
         }
-        if (!history_remove_oldest(app, 0U)) {
+        if (!g_hash_table_remove(entries, oldest_key)) {
             history_entry_free(entry);
             g_strfreev(fields);
             return TRUE;
         }
+        --(*count);
         truncated = TRUE;
     }
 
-    g_hash_table_replace(app->history.app_history,
+    g_hash_table_replace(entries,
                          g_strdup(entry->key), entry);
-    if (!existed) app->history.history_entry_count++;
+    if (!existed) (*count)++;
     g_strfreev(fields);
     return truncated;
 }
@@ -473,26 +487,36 @@ static int history_load_path(const char *path, GHashTable **out_entries,
         return ENOMEM;
     }
 
-    LsmApp loader = {0};
-    loader.history.app_history = loaded;
+    /* The parser owns only its isolated model, not a multi-megabyte GTK
+     * application and monitor snapshot on the worker's limited stack. */
+    guint count = 0U;
     gboolean truncated = FALSE;
     char line[LSM_HISTORY_MAX_LINE_BYTES];
-    while (fgets(line, sizeof(line), file)) {
-        size_t length = strlen(line);
-        const gboolean complete =
-            length > 0U && line[length - 1U] == '\n';
-        if (!complete && !feof(file)) {
-            int value = 0;
-            while ((value = fgetc(file)) != '\n' && value != EOF) {}
-            truncated = TRUE;
+    size_t length = 0U;
+    gboolean invalid = FALSE;
+    int byte = 0;
+    /* Read complete bounded records as bytes. strlen(fgets()) cannot
+     * distinguish an embedded NUL from the end of a record and may drain
+     * the next valid row. A final unterminated row is a torn write. */
+    while ((byte = fgetc(file)) != EOF) {
+        if (byte == '\n') {
+            if (invalid) truncated = TRUE;
+            else {
+                if (length > 0U && line[length - 1U] == '\r') --length;
+                line[length] = '\0';
+                if (history_load_record(loaded, &count, line)) truncated = TRUE;
+            }
+            length = 0U;
+            invalid = FALSE;
             continue;
         }
-        while (length > 0U &&
-               (line[length - 1U] == '\n' ||
-                line[length - 1U] == '\r'))
-            line[--length] = '\0';
-        if (history_load_record(&loader, line)) truncated = TRUE;
+        if (byte == 0 || length >= sizeof(line) - 1U) {
+            invalid = TRUE;
+            continue;
+        }
+        if (!invalid) line[length++] = (char)byte;
     }
+    if (invalid || length > 0U) truncated = TRUE;
 
     const int stream_failure = ferror(file)
         ? (errno != 0 ? errno : EIO) : 0;
@@ -504,7 +528,7 @@ static int history_load_path(const char *path, GHashTable **out_entries,
     }
 
     *out_entries = loaded;
-    *out_count = loader.history.history_entry_count;
+    *out_count = count;
     *out_truncated = truncated;
     return 0;
 }
