@@ -2387,48 +2387,113 @@ static bool native_veth_contract(void)
 
 /* Resolve the workspace filesystem's actual kernel block identity. Test
  * only a disposable regular file; never write a raw device or existing file. */
-static bool workspace_disk_name(char *name, size_t capacity)
+static bool workload_disk_members(const char *device,
+    const LsmBlockDeviceRecord *rows, size_t count, bool *selected, unsigned depth)
+{
+    /* Follow native device-mapper/RAID backing edges before considering
+     * the whole-device inventory. Partitions resolve to their parent disk.
+     * No guessed disk name or arbitrary unrelated disk is acceptable. */
+    if (depth >= 16U) return false;
+    char path[4096], child[4096];
+    int n = snprintf(path, sizeof(path), "%s/slaves", device);
+    if (n <= 0 || (size_t)n >= sizeof(path)) return false;
+    DIR *slaves = opendir(path);
+    bool has_slaves = false, okay = true;
+    if (slaves) {
+        for (;;) {
+            errno = 0;
+            struct dirent *entry = readdir(slaves);
+            if (!entry) {
+                if (errno != 0) okay = false;
+                break;
+            }
+            if (entry->d_name[0] == '.') continue;
+            has_slaves = true;
+            n = snprintf(child, sizeof(child), "%s/%s", path, entry->d_name);
+            if (n <= 0 || (size_t)n >= sizeof(child)) { okay = false; break; }
+            char *resolved = realpath(child, NULL);
+            if (!resolved) { okay = false; break; }
+            const bool member = workload_disk_members(resolved, rows, count, selected, depth + 1U);
+            free(resolved);
+            if (!member) { okay = false; break; }
+        }
+        if (closedir(slaves) != 0) okay = false;
+    } else if (errno != ENOENT && errno != ENOTDIR) return false;
+    if (!okay || has_slaves) return okay;
+
+    n = snprintf(path, sizeof(path), "%s/partition", device);
+    if (n <= 0 || (size_t)n >= sizeof(path)) return false;
+    if (access(path, F_OK) == 0) {
+        const char *slash = strrchr(device, '/');
+        if (!slash || slash == device || (size_t)(slash - device) >= sizeof(child)) return false;
+        memcpy(child, device, (size_t)(slash - device));
+        child[slash - device] = '\0';
+        return workload_disk_members(child, rows, count, selected, depth + 1U);
+    }
+    const char *name = strrchr(device, '/');
+    if (!name || !name[1]) return false;
+    for (size_t i = 0U; i < count; ++i) {
+        if (strcmp(name + 1, rows[i].name) == 0) {
+            selected[i] = true;
+            return true;
+        }
+    }
+    fprintf(stderr, "Disk workload: backing device %s is not in native inventory\n", name + 1);
+    return false;
+}
+
+static bool workload_file_members(int fd, const LsmBlockDeviceRecord *rows,
+                                  size_t count, bool *selected)
 {
     struct stat info;
-    if (stat(".", &info) != 0) return false;
+    if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode)) return false;
     char link[256];
-    const int written = snprintf(link, sizeof(link), "/sys/dev/block/%u:%u",
-                                 major(info.st_dev), minor(info.st_dev));
-    if (written <= 0 || (size_t)written >= sizeof(link)) return false;
-    char *resolved = realpath(link, NULL);
-    if (!resolved) return false;
-    char partition[1024];
-    const int n = snprintf(partition, sizeof(partition), "%s/partition", resolved);
-    bool okay = n > 0 && (size_t)n < sizeof(partition);
-    if (okay && access(partition, F_OK) == 0) {
-        char *slash = strrchr(resolved, '/');
-        if (!slash || slash == resolved) okay = false;
-        else *slash = '\0';
+    const int n = snprintf(link, sizeof(link), "/sys/dev/block/%u:%u",
+                           major(info.st_dev), minor(info.st_dev));
+    if (n <= 0 || (size_t)n >= sizeof(link)) return false;
+    char *device = realpath(link, NULL);
+    if (!device) {
+        fprintf(stderr, "Disk workload: cannot resolve file device %u:%u: %s\n",
+                major(info.st_dev), minor(info.st_dev), strerror(errno));
+        return false;
     }
-    const char *base = strrchr(resolved, '/');
-    if (!base || !base[1] || strlen(base + 1) >= capacity) okay = false;
-    if (okay) strcpy(name, base + 1);
-    free(resolved);
+    fprintf(stderr, "Disk workload: file device %u:%u resolves to %s\n",
+            major(info.st_dev), minor(info.st_dev), device);
+    memset(selected, 0, count * sizeof(*selected));
+    const bool okay = workload_disk_members(device, rows, count, selected, 0U);
+    free(device);
     return okay;
 }
 
+typedef struct {
+    uint64_t before_read, before_write, after_read, after_write;
+    LsmDiskCounters before;
+} WorkloadDiskSample;
+
 static bool disk_workload_checks(LsmSystemSources *sources,
-                                 const LsmBlockDeviceRecord *row,
-                                 int fd, const char *path, unsigned char *buffer)
+    const LsmBlockDeviceRecord *rows, size_t count, const bool *selected,
+    int fd, const char *path, unsigned char *buffer)
 {
     const size_t chunk = 1024U * 1024U;
     const uint64_t sectors = 16U * chunk / 512U;
-    uint64_t before_read = 0U, before_write = 0U;
-    uint64_t after_read = 0U, after_write = 0U;
-    LsmDiskCounters before = {0}, after = {0};
-    REQUIRE(lsm_sources_read_block_counters(sources, row->name,
-                                            row->instance_identity, &before));
-    REQUIRE(independent_disk_sectors(row->name, &before_read, &before_write));
+    WorkloadDiskSample samples[LSM_MAX_DISKS] = {0};
+    size_t members = 0U;
+    for (size_t i = 0U; i < count; ++i) {
+        if (!selected[i]) continue;
+        ++members;
+        fprintf(stderr, "Disk workload: monitoring backing device %s\n", rows[i].name);
+        REQUIRE(lsm_sources_read_block_counters(sources, rows[i].name,
+            rows[i].instance_identity, &samples[i].before));
+        REQUIRE(independent_disk_sectors(rows[i].name,
+            &samples[i].before_read, &samples[i].before_write));
+    }
+    REQUIRE(members > 0U);
     memset(buffer, 0x6d, chunk);
     for (unsigned i = 0U; i < 16U; ++i)
         REQUIRE(write(fd, buffer, chunk) == (ssize_t)chunk);
     REQUIRE(fdatasync(fd) == 0);
     int reader = open(path, O_RDONLY | O_DIRECT | O_CLOEXEC);
+    if (reader < 0) fprintf(stderr, "Disk workload: direct-read open: %s\n", strerror(errno));
     REQUIRE(reader >= 0);
     bool okay = true;
     for (unsigned i = 0U; i < 16U && okay; ++i) {
@@ -2439,43 +2504,103 @@ static bool disk_workload_checks(LsmSystemSources *sources,
     }
     okay = close(reader) == 0 && okay;
     REQUIRE(okay);
+    /* A striped or mirrored native stack may distribute I/O across disks.
+     * Require the full workload in aggregate, plus an independent
+     * per-device bracket for every production sample. */
     bool observed = false;
-    for (unsigned i = 0U; i < 40U && !observed; ++i) {
-        REQUIRE(independent_disk_sectors(row->name, &after_read, &after_write));
-        observed = after_read >= before_read + sectors &&
-                   after_write >= before_write + sectors;
+    uint64_t read_delta = 0U, write_delta = 0U;
+    for (unsigned attempt = 0U; attempt < 40U && !observed; ++attempt) {
+        read_delta = 0U;
+        write_delta = 0U;
+        for (size_t i = 0U; i < count; ++i) {
+            if (!selected[i]) continue;
+            WorkloadDiskSample *sample = &samples[i];
+            REQUIRE(independent_disk_sectors(rows[i].name,
+                &sample->after_read, &sample->after_write));
+            REQUIRE(sample->after_read >= sample->before_read &&
+                    sample->after_write >= sample->before_write);
+            uint64_t rd = sample->after_read - sample->before_read;
+            uint64_t wr = sample->after_write - sample->before_write;
+            read_delta += rd > sectors ? sectors : rd;
+            write_delta += wr > sectors ? sectors : wr;
+        }
+        observed = read_delta >= sectors && write_delta >= sectors;
         if (!observed) settle(50U);
     }
+    fprintf(stderr, "Disk workload: independently observed at least %llu read and %llu write sectors\n",
+            (unsigned long long)read_delta, (unsigned long long)write_delta);
     REQUIRE(observed);
-    REQUIRE(lsm_sources_read_block_counters(sources, row->name,
-                                            row->instance_identity, &after));
-    uint64_t final_read = 0U, final_write = 0U;
-    REQUIRE(independent_disk_sectors(row->name, &final_read, &final_write));
-    REQUIRE(after_read <= after.read_sectors && after.read_sectors <= final_read &&
-            after_write <= after.write_sectors && after.write_sectors <= final_write);
-    REQUIRE(after.read_sectors >= before.read_sectors + sectors &&
-            after.write_sectors >= before.write_sectors + sectors);
+    read_delta = 0U;
+    write_delta = 0U;
+    for (size_t i = 0U; i < count; ++i) {
+        if (!selected[i]) continue;
+        WorkloadDiskSample *sample = &samples[i];
+        LsmDiskCounters after = {0};
+        REQUIRE(lsm_sources_read_block_counters(sources, rows[i].name,
+            rows[i].instance_identity, &after));
+        uint64_t final_read = 0U, final_write = 0U;
+        REQUIRE(independent_disk_sectors(rows[i].name, &final_read, &final_write));
+        REQUIRE(sample->after_read <= after.read_sectors && after.read_sectors <= final_read &&
+                sample->after_write <= after.write_sectors && after.write_sectors <= final_write);
+        REQUIRE(after.read_sectors >= sample->before.read_sectors &&
+                after.write_sectors >= sample->before.write_sectors);
+        const uint64_t rd = after.read_sectors - sample->before.read_sectors;
+        const uint64_t wr = after.write_sectors - sample->before.write_sectors;
+        read_delta += rd > sectors ? sectors : rd;
+        write_delta += wr > sectors ? sectors : wr;
+    }
+    REQUIRE(read_delta >= sectors && write_delta >= sectors);
     return true;
 }
 
 static bool native_disk_workload_contract(void)
 {
-    char name[64];
-    REQUIRE(workspace_disk_name(name, sizeof(name)));
     LsmSystemSources *sources = NULL;
     REQUIRE(lsm_sources_init(&sources));
     LsmBlockDeviceRecord rows[LSM_MAX_DISKS] = {0};
     size_t count = 0U;
     const bool inventory = lsm_sources_list_block_devices_checked(
         sources, rows, LSM_MAX_DISKS, &count);
-    const LsmBlockDeviceRecord *row = NULL;
-    for (size_t i = 0U; inventory && i < count; ++i)
-        if (strcmp(name, rows[i].name) == 0) row = &rows[i];
-    char path[] = ".system-monitor-io-qualification-XXXXXX";
-    int fd = row ? mkstemp(path) : -1;
+    if (!inventory || !count) {
+        fprintf(stderr, "Disk workload: native inventory failed or empty (count=%zu): %s\n",
+                count, strerror(errno));
+        lsm_sources_destroy(sources);
+        return false;
+    }
+    /* Select the file before resolving its backing device. Runner workspaces
+     * can be on logical volumes or virtual filesystems. Alternate writable
+     * locations are preflight choices only; once I/O starts, any failed
+     * assertion fails the qualification, without retrying another disk. */
+    const char *directories[] = {".", getenv("RUNNER_TEMP"), "/var/tmp", "/tmp"};
+    char path[4096];
+    bool selected[LSM_MAX_DISKS] = {false};
+    int fd = -1;
+    for (size_t i = 0U; i < sizeof(directories)/sizeof(directories[0]); ++i) {
+        if (!directories[i] || !*directories[i]) continue;
+        const int n = snprintf(path, sizeof(path), "%s/.system-monitor-io-qualification-XXXXXX",
+                               directories[i]);
+        if (n <= 0 || (size_t)n >= sizeof(path)) continue;
+        fd = mkstemp(path);
+        if (fd < 0) {
+            fprintf(stderr, "Disk workload: cannot create fixture in %s: %s\n",
+                    directories[i], strerror(errno));
+            continue;
+        }
+        if (workload_file_members(fd, rows, count, selected)) break;
+        const bool closed = close(fd) == 0;
+        const bool removed = unlink(path) == 0;
+        fd = -1;
+        if (!closed || !removed) {
+            lsm_sources_destroy(sources);
+            return false;
+        }
+    }
     void *buffer = NULL;
-    const bool allocated = fd >= 0 && posix_memalign(&buffer, 4096U, 1024U * 1024U) == 0;
-    bool okay = allocated && disk_workload_checks(sources, row, fd, path, buffer);
+    const int allocation = fd >= 0 ? posix_memalign(&buffer, 4096U, 1024U * 1024U) : EINVAL;
+    if (fd < 0) fprintf(stderr, "Disk workload: no writable native block-backed fixture location\n");
+    else if (allocation) fprintf(stderr, "Disk workload: aligned allocation: %s\n", strerror(allocation));
+    bool okay = fd >= 0 && allocation == 0 &&
+        disk_workload_checks(sources, rows, count, selected, fd, path, buffer);
     free(buffer);
     if (fd >= 0) {
         okay = close(fd) == 0 && okay;
@@ -2658,7 +2783,7 @@ int main(int argc, char **argv)
         {"PSI duplicate extensions, malformed records and native counter bounds", pressure_contract},
         {"Native disk sectors bracketed by independent procfs samples", native_disk_counter_contract},
         {"Block replacement identity, malformed stats and baseline recovery", disk_replacement_contract},
-        {"Native synced write and direct-read workload on workspace block device", native_disk_workload_contract},
+        {"Native synced write and direct-read workload on resolved backing disks", native_disk_workload_contract},
         {"Deterministic scanner cancellation, coalescing and provider failure recovery", scanner_cancellation_contract}
     };
     unsigned failures = 0U, executed = 0U;
