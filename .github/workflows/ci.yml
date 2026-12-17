@@ -16,9 +16,16 @@ concurrency:
 jobs:
   test:
     name: Verify source
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64, linux-native]
     timeout-minutes: 30
     steps:
+      - name: Prepare isolated Ubuntu build environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y ca-certificates sudo git curl jq gh unzip zip xz-utils build-essential
       - name: Install verification dependencies
         env:
           DEBIAN_FRONTEND: noninteractive
@@ -121,12 +128,24 @@ jobs:
             make BUILD_DIR=build-qualification-asan ENABLE_LTO=0 CFLAGS='-O1 -g' \
               CC='gcc -fsanitize=address,undefined -fno-omit-frame-pointer' qualification-temporal qualification-network qualification-workers-sustained
 
+    container:
+      image: ubuntu:24.04
+    defaults:
+      run:
+        shell: bash
   linux-release:
     name: Build and qualify Linux release artifacts
     needs: test
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64, linux-native]
     timeout-minutes: 30
     steps:
+      - name: Prepare isolated Ubuntu build environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y ca-certificates sudo git curl jq gh unzip zip xz-utils build-essential
       - name: Check out exact tested source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -204,12 +223,24 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+    container:
+      image: ubuntu:24.04
+    defaults:
+      run:
+        shell: bash
   clean-installer:
     name: Qualify exact native installer on a clean host
     needs: linux-release
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64, linux-native]
     timeout-minutes: 30
     steps:
+      - name: Prepare isolated Ubuntu build environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y ca-certificates sudo git curl jq gh unzip zip xz-utils build-essential
       - name: Install clean-host dependencies
         run: |
           sudo apt-get update
@@ -321,10 +352,15 @@ jobs:
           sudo unshare -n dpkg --install "$deb"
           test "$(dpkg-query -W -f='${Status}' system-monitor)" = "install ok installed"
 
+    container:
+      image: ubuntu:24.04
+    defaults:
+      run:
+        shell: bash
   windows-release:
     name: Build and qualify exact Windows release artifact
     needs: test
-    runs-on: windows-2025
+    runs-on: [self-hosted, Windows, X64, leviathan]
     timeout-minutes: 12
     steps:
       - name: Check out source
@@ -346,7 +382,7 @@ jobs:
   full-qualification:
     name: Report complete qualification evidence
     needs: [linux-release, clean-installer, windows-release]
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64, linux-native]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Report outstanding qualification domains
