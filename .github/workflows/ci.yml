@@ -16,7 +16,7 @@ concurrency:
 jobs:
   test:
     name: Verify source
-    runs-on: [self-hosted, Linux, X64, linux-native]
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - name: Prepare isolated Ubuntu build environment
@@ -136,7 +136,7 @@ jobs:
   linux-release:
     name: Build and qualify Linux release artifacts
     needs: test
-    runs-on: [self-hosted, Linux, X64, linux-native]
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - name: Prepare isolated Ubuntu build environment
@@ -231,7 +231,7 @@ jobs:
   clean-installer:
     name: Qualify exact native installer on a clean host
     needs: linux-release
-    runs-on: [self-hosted, Linux, X64, linux-native]
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - name: Prepare isolated Ubuntu build environment
@@ -360,7 +360,7 @@ jobs:
   windows-release:
     name: Build and qualify exact Windows release artifact
     needs: test
-    runs-on: [self-hosted, Windows, X64, leviathan]
+    runs-on: windows-2022
     timeout-minutes: 12
     steps:
       - name: Check out source
