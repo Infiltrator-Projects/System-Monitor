@@ -378,7 +378,8 @@ jobs:
   windows-release:
     name: Build and qualify exact Windows release artifact
     needs: test
-    runs-on: windows-2022
+    # Verify reversible EcoQoS on a runner that can query ProcessPowerThrottling.
+    runs-on: windows-2025
     timeout-minutes: 12
     steps:
       - name: Check out source
