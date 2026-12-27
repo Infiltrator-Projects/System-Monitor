@@ -164,6 +164,13 @@ GtkWidget *lsm_app_page_registry_window(const LsmApp *app)
 void lsm_app_page_registry_set_active(LsmApp *app, LsmTabIndex page)
 {
     if (!app || page < 0 || page >= LSM_TAB_COUNT) return;
+    /* Never let a deferred startup preference undo a newer tab selection.
+     * The restore callback clears its source ID before switching pages. */
+    if (app->runtime.initial_tab_restore_source != 0U) {
+        g_source_remove(app->runtime.initial_tab_restore_source);
+        app->runtime.initial_tab_restore_source = 0U;
+        app->runtime.initial_tab_after_paint = LSM_TAB_PERFORMANCE;
+    }
     app->runtime.active_tab = (gint)page;
     app->runtime.last_tab = (gint)page;
 }

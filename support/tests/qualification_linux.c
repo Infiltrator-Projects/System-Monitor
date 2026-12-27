@@ -1363,7 +1363,10 @@ static void drain_gui(unsigned milliseconds)
 {
     const double deadline = monotonic_seconds() + (double)milliseconds / 1000.0;
     do {
-        while (g_main_context_pending(NULL))
+        /* Rendering and telemetry can enqueue another event before the
+         * queue empties, especially on a software-rendered display. Bound
+         * the inner loop as well so every page is actually inspected. */
+        while (g_main_context_pending(NULL) && monotonic_seconds() < deadline)
             (void)g_main_context_iteration(NULL, FALSE);
         settle(5U);
     } while (monotonic_seconds() < deadline);
@@ -1378,15 +1381,22 @@ static bool gui_contract(void)
         "org.infiltrator.Qualification", G_APPLICATION_NON_UNIQUE);
     REQUIRE(g_application_register(G_APPLICATION(application), NULL, NULL));
     lsm_app_activate(application, app);
-    drain_gui(400U);
     GtkWidget *window = lsm_app_presentation_window(app);
     GtkWidget *book = lsm_app_page_registry_notebook(app);
     REQUIRE(GTK_IS_WINDOW(window) && GTK_IS_NOTEBOOK(book));
     REQUIRE(gtk_notebook_get_n_pages(GTK_NOTEBOOK(book)) == LSM_TAB_COUNT);
+    /* Select a different tab before the deferred restore callback can
+     * run. The user's first navigation must win over the saved default. */
+    gtk_notebook_set_current_page(GTK_NOTEBOOK(book), LSM_TAB_PROCESSES);
+    drain_gui(400U);
+    REQUIRE(gtk_notebook_get_current_page(GTK_NOTEBOOK(book)) == LSM_TAB_PROCESSES);
     for (unsigned round = 0U; round < 2U; round++) {
         for (int page = 0; page < LSM_TAB_COUNT; page++) {
             gtk_notebook_set_current_page(GTK_NOTEBOOK(book), page);
             drain_gui(150U);
+            if (gtk_notebook_get_current_page(GTK_NOTEBOOK(book)) != page)
+                fprintf(stderr, "Round %u expected page %d, observed %d\n",
+                        round, page, gtk_notebook_get_current_page(GTK_NOTEBOOK(book)));
             REQUIRE(gtk_notebook_get_current_page(GTK_NOTEBOOK(book)) == page);
             REQUIRE(lsm_app_page_registry_page_built(app, (LsmTabIndex)page));
             GtkWidget *child = gtk_notebook_get_nth_page(GTK_NOTEBOOK(book), page);
