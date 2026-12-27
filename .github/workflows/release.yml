@@ -118,7 +118,7 @@ jobs:
           chmod +x "release/$installer"
           "release/$installer" --help >/dev/null
 
-          current_main=$(gh api "repos/${GH_REPO}/git/ref/heads/main" --jq '.object.sha')
+          current_main=$(gh api "repos/${GH_REPO}/git/ref/heads/main" --template '{{.object.sha}}')
           if [[ "$current_main" != "$SOURCE_SHA" ]]; then
             printf 'Verified commit %s was superseded by main %s; nothing to publish.\n' \
               "$SOURCE_SHA" "$current_main"
@@ -128,7 +128,7 @@ jobs:
           tag_exists=false
           tag_sha=
           if tag_identity=$(gh api "repos/${GH_REPO}/git/ref/tags/${tag}" \
-              --jq '"\(.object.type) \(.object.sha)"' 2>/dev/null); then
+              --template '{{.object.type}} {{.object.sha}}' 2>/dev/null); then
             read -r tag_type tag_sha <<<"$tag_identity"
             if [[ "$tag_type" != "commit" ]]; then
               printf 'Release tag %s is not a lightweight commit tag; refusing to reinterpret it.\n' \
@@ -138,7 +138,7 @@ jobs:
             if [[ "$tag_sha" != "$SOURCE_SHA" ]]; then
               mapfile -t comparison < <(
                 gh api "repos/${GH_REPO}/compare/${tag_sha}...${SOURCE_SHA}" \
-                  --jq '(.files | length | tostring), (.files[].filename)'
+                  --template '{{println (len .files)}}{{range .files}}{{println .filename}}{{end}}'
               )
               test "${#comparison[@]}" -ge 1
               changed_file_count="${comparison[0]}"
@@ -174,7 +174,7 @@ jobs:
           expected_assets=$(printf '%s\n' "${assets[@]}" | sort)
           verify_release_bytes() {
             local remote_assets tmp asset
-            remote_assets=$(gh release view "$tag" --json assets --jq '.assets[].name' | sort)
+            remote_assets=$(gh release view "$tag" --json assets --template '{{range .assets}}{{println .name}}{{end}}' | sort)
             if [[ "$remote_assets" != "$expected_assets" ]]; then
               printf 'Release %s has an unexpected asset set.\n' "$tag" >&2
               return 1
@@ -197,12 +197,12 @@ jobs:
 
           draft_exists=false
           if gh release view "$tag" >/dev/null 2>&1; then
-            is_draft=$(gh release view "$tag" --json isDraft --jq '.isDraft')
+            is_draft=$(gh release view "$tag" --json isDraft --template '{{.isDraft}}')
             if [[ "$is_draft" == "true" ]]; then
               draft_exists=true
               if [[ "$tag_exists" != "true" ]]; then
                 draft_target=$(gh release view "$tag" --json targetCommitish \
-                  --jq '.targetCommitish')
+                  --template '{{.targetCommitish}}')
                 if [[ "$draft_target" != "$SOURCE_SHA" ]]; then
                   printf 'Draft %s targets %s instead of qualified source %s.\n' \
                     "$tag" "$draft_target" "$SOURCE_SHA" >&2
@@ -240,5 +240,5 @@ jobs:
           # then prove the same immutable state once more afterwards.
           verify_release_bytes
           gh release edit "$tag" --draft=false --latest
-          test "$(gh release view "$tag" --json isDraft --jq '.isDraft')" = "false"
+          test "$(gh release view "$tag" --json isDraft --template '{{.isDraft}}')" = "false"
           verify_release_bytes

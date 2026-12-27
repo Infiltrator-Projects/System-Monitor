@@ -27,7 +27,7 @@ jobs:
           set -euo pipefail
           export DEBIAN_FRONTEND=noninteractive
           sudo apt-get update
-          sudo apt-get install -y ca-certificates sudo git curl jq gh unzip zip xz-utils build-essential
+          sudo apt-get install -y ca-certificates sudo git curl gh unzip zip xz-utils build-essential
       - name: Install verification dependencies
         env:
           DEBIAN_FRONTEND: noninteractive
@@ -156,7 +156,7 @@ jobs:
           set -euo pipefail
           export DEBIAN_FRONTEND=noninteractive
           sudo apt-get update
-          sudo apt-get install -y ca-certificates sudo git curl jq gh unzip zip xz-utils build-essential
+          sudo apt-get install -y ca-certificates sudo git curl gh unzip zip xz-utils build-essential
       - name: Check out exact tested source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -260,7 +260,7 @@ jobs:
           set -euo pipefail
           export DEBIAN_FRONTEND=noninteractive
           sudo apt-get update
-          sudo apt-get install -y ca-certificates sudo git curl jq gh unzip zip xz-utils build-essential
+          sudo apt-get install -y ca-certificates sudo git curl gh unzip zip xz-utils build-essential
       - name: Install clean-host dependencies
         run: |
           sudo apt-get update
