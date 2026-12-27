@@ -58,6 +58,25 @@ jobs:
           fetch-depth: 0
           submodules: recursive
 
+      - name: Verify the exact checkout and Common revision in the build container
+        shell: bash
+        run: |
+          set -euo pipefail
+          checkout=$(realpath "$GITHUB_WORKSPACE")
+          test "$checkout" = "$(pwd -P)"
+          common="$checkout/src/infiltratr-common"
+          test -e "$common/.git"
+          # Container actions and checkout may use different HOME directories.
+          # Retain Git ownership checks for every other directory.
+          export GIT_CONFIG_COUNT=2
+          export GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$checkout"
+          export GIT_CONFIG_KEY_1=safe.directory GIT_CONFIG_VALUE_1="$common"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD:src/infiltratr-common)" = "$(git -C "$common" rev-parse HEAD)"
+          printf '%s\n' 'GIT_CONFIG_COUNT=2' 'GIT_CONFIG_KEY_0=safe.directory' \
+            "GIT_CONFIG_VALUE_0=$checkout" 'GIT_CONFIG_KEY_1=safe.directory' \
+            "GIT_CONFIG_VALUE_1=$common" >> "$GITHUB_ENV"
+
       - name: Reject destructive release automation
         shell: bash
         run: |
@@ -151,6 +170,25 @@ jobs:
         with:
           fetch-depth: 0
           submodules: recursive
+
+      - name: Verify the exact checkout and Common revision in the build container
+        shell: bash
+        run: |
+          set -euo pipefail
+          checkout=$(realpath "$GITHUB_WORKSPACE")
+          test "$checkout" = "$(pwd -P)"
+          common="$checkout/src/infiltratr-common"
+          test -e "$common/.git"
+          # Container actions and checkout may use different HOME directories.
+          # Retain Git ownership checks for every other directory.
+          export GIT_CONFIG_COUNT=2
+          export GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$checkout"
+          export GIT_CONFIG_KEY_1=safe.directory GIT_CONFIG_VALUE_1="$common"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD:src/infiltratr-common)" = "$(git -C "$common" rev-parse HEAD)"
+          printf '%s\n' 'GIT_CONFIG_COUNT=2' 'GIT_CONFIG_KEY_0=safe.directory' \
+            "GIT_CONFIG_VALUE_0=$checkout" 'GIT_CONFIG_KEY_1=safe.directory' \
+            "GIT_CONFIG_VALUE_1=$common" >> "$GITHUB_ENV"
 
       - name: Set reproducible release timestamp
         shell: bash
