@@ -14,18 +14,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The network tests and offline package lifecycle require private mount
+  # and network namespaces on a disposable VM.
   test:
     name: Verify source
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - name: Prepare isolated Ubuntu build environment
+      - name: Prepare the disposable Ubuntu runner
         shell: bash
         run: |
           set -euo pipefail
           export DEBIAN_FRONTEND=noninteractive
-          apt-get update
-          apt-get install -y ca-certificates sudo git curl jq gh unzip zip xz-utils build-essential
+          sudo apt-get update
+          sudo apt-get install -y ca-certificates sudo git curl jq gh unzip zip xz-utils build-essential
       - name: Install verification dependencies
         env:
           DEBIAN_FRONTEND: noninteractive
@@ -58,7 +60,7 @@ jobs:
           fetch-depth: 0
           submodules: recursive
 
-      - name: Verify the exact checkout and Common revision in the build container
+      - name: Verify the exact checkout and Common revision on the runner
         shell: bash
         run: |
           set -euo pipefail
@@ -66,16 +68,8 @@ jobs:
           test "$checkout" = "$(pwd -P)"
           common="$checkout/src/infiltratr-common"
           test -e "$common/.git"
-          # Container actions and checkout may use different HOME directories.
-          # Retain Git ownership checks for every other directory.
-          export GIT_CONFIG_COUNT=2
-          export GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$checkout"
-          export GIT_CONFIG_KEY_1=safe.directory GIT_CONFIG_VALUE_1="$common"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git rev-parse HEAD:src/infiltratr-common)" = "$(git -C "$common" rev-parse HEAD)"
-          printf '%s\n' 'GIT_CONFIG_COUNT=2' 'GIT_CONFIG_KEY_0=safe.directory' \
-            "GIT_CONFIG_VALUE_0=$checkout" 'GIT_CONFIG_KEY_1=safe.directory' \
-            "GIT_CONFIG_VALUE_1=$common" >> "$GITHUB_ENV"
 
       - name: Reject destructive release automation
         shell: bash
@@ -147,8 +141,6 @@ jobs:
             make BUILD_DIR=build-qualification-asan ENABLE_LTO=0 CFLAGS='-O1 -g' \
               CC='gcc -fsanitize=address,undefined -fno-omit-frame-pointer' qualification-temporal qualification-network qualification-workers-sustained
 
-    container:
-      image: ubuntu:24.04
     defaults:
       run:
         shell: bash
@@ -158,20 +150,20 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - name: Prepare isolated Ubuntu build environment
+      - name: Prepare the disposable Ubuntu runner
         shell: bash
         run: |
           set -euo pipefail
           export DEBIAN_FRONTEND=noninteractive
-          apt-get update
-          apt-get install -y ca-certificates sudo git curl jq gh unzip zip xz-utils build-essential
+          sudo apt-get update
+          sudo apt-get install -y ca-certificates sudo git curl jq gh unzip zip xz-utils build-essential
       - name: Check out exact tested source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           submodules: recursive
 
-      - name: Verify the exact checkout and Common revision in the build container
+      - name: Verify the exact checkout and Common revision on the runner
         shell: bash
         run: |
           set -euo pipefail
@@ -179,16 +171,8 @@ jobs:
           test "$checkout" = "$(pwd -P)"
           common="$checkout/src/infiltratr-common"
           test -e "$common/.git"
-          # Container actions and checkout may use different HOME directories.
-          # Retain Git ownership checks for every other directory.
-          export GIT_CONFIG_COUNT=2
-          export GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$checkout"
-          export GIT_CONFIG_KEY_1=safe.directory GIT_CONFIG_VALUE_1="$common"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git rev-parse HEAD:src/infiltratr-common)" = "$(git -C "$common" rev-parse HEAD)"
-          printf '%s\n' 'GIT_CONFIG_COUNT=2' 'GIT_CONFIG_KEY_0=safe.directory' \
-            "GIT_CONFIG_VALUE_0=$checkout" 'GIT_CONFIG_KEY_1=safe.directory' \
-            "GIT_CONFIG_VALUE_1=$common" >> "$GITHUB_ENV"
 
       - name: Set reproducible release timestamp
         shell: bash
@@ -261,8 +245,6 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-    container:
-      image: ubuntu:24.04
     defaults:
       run:
         shell: bash
@@ -272,13 +254,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - name: Prepare isolated Ubuntu build environment
+      - name: Prepare the disposable Ubuntu runner
         shell: bash
         run: |
           set -euo pipefail
           export DEBIAN_FRONTEND=noninteractive
-          apt-get update
-          apt-get install -y ca-certificates sudo git curl jq gh unzip zip xz-utils build-essential
+          sudo apt-get update
+          sudo apt-get install -y ca-certificates sudo git curl jq gh unzip zip xz-utils build-essential
       - name: Install clean-host dependencies
         run: |
           sudo apt-get update
@@ -390,8 +372,6 @@ jobs:
           sudo unshare -n dpkg --install "$deb"
           test "$(dpkg-query -W -f='${Status}' system-monitor)" = "install ok installed"
 
-    container:
-      image: ubuntu:24.04
     defaults:
       run:
         shell: bash
