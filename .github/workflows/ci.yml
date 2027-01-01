@@ -348,9 +348,23 @@ jobs:
             test "$(dpkg-query -W -f='${Version}' system-monitor)" = "$version"
             (cd /System/Resources/Fonts && sha256sum -c "$RUNNER_TEMP/fonts.sha256")
           done
-          # Exercise a real historical package, not a fabricated version or a
-          # same-version reinstall. Fonts are already authenticated locally.
-          sudo unshare -n dpkg --install "$RUNNER_TEMP/upgrade-baseline.deb"
+          # The 1.0.244 helper knows only the original flat font names.
+          # Supply those exact files from the verified, grouped installation
+          # through the historical helper's offline source directory.
+          baseline="$RUNNER_TEMP/upgrade-baseline.deb"
+          seed="$RUNNER_TEMP/baseline-fonts"
+          mkdir "$seed"
+          dpkg-deb -x "$baseline" "$RUNNER_TEMP/baseline"
+          awk 'length($1) == 64 && $2 ~ /^(daimler|mb_corpo)_[a-z0-9_]+\.ttf$/ {print $1, $2}' \
+            "$RUNNER_TEMP/baseline/usr/lib/system-monitor/ensure-extended-fonts" > "$seed/manifest"
+          test "$(wc -l < "$seed/manifest")" -eq 23
+          while read -r digest name; do
+            relative=$(awk -v hash="$digest" '$1 == hash {print substr($0, 67)}' "$RUNNER_TEMP/fonts.sha256")
+            test -n "$relative"
+            install -m 0644 "/System/Resources/Fonts/$relative" "$seed/$name"
+          done < "$seed/manifest"
+          (cd "$seed" && sha256sum -c manifest)
+          sudo unshare -n env INFILTRATR_EXTENDED_FONT_SOURCE_DIR="$seed" dpkg --install "$baseline"
           test "$(dpkg-query -W -f='${Version}' system-monitor)" = 1.0.244
           test "$(dpkg-query -W -f='${Status}' system-monitor)" = "install ok installed"
           mkdir -p "$RUNNER_TEMP/native-build"
