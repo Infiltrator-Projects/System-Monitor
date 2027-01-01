@@ -101,13 +101,13 @@ metadata and never expose stale destination bytes.
 
 ## Clock resource integration
 
-Canonical Unix instants and duration measurements remain System Monitor state. System Settings owns the selected clock ID, and Common owns the validated native resource ABI. Explicit clock faces render only through the installed `/System/Resources/Clocks` provider for that stable ID; a missing resource is unavailable rather than an invitation to reimplement its notation. The Linux presentation adapter caches one validated Common clock presentation handle for the selected ID, and serialises selection replacement and invocation through the policy mutex so a module cannot be unloaded during formatting. Changing the selection replaces that handle; installing system clock modules is visible on the next application start. Canonical duration projection remains independent of installed clock faces.
+Canonical Unix instants and duration measurements remain System Monitor state. System Settings owns the selected clock ID, and Common owns the validated native resource ABI. Explicit clock faces render only through the installed `/System/Libraries/Clocks` provider for that stable ID; a missing resource is unavailable rather than an invitation to reimplement its notation. The Linux presentation adapter caches one validated Common clock presentation handle for the selected ID, and serialises selection replacement and invocation through the policy mutex so a module cannot be unloaded during formatting. Changing the selection replaces that handle; installing system clock modules is visible on the next application start. Canonical duration projection remains independent of installed clock faces.
 
 ## Calendar resource integration
 
 The active System Settings calendar ID is independent of its clock ID.
 System Monitor resolves selected non-Gregorian dates through Common's
-validated native Calendar Resource provider in /System/Resources/Calendars,
+validated native Calendar Resource provider in /System/Libraries/Calendars,
 rather than implementing chronology locally. One lazy provider is retained
 behind the temporal policy mutex; Common owns replacement by stable ID and
 bounded retries when an installed module is absent. Unavailable custom
@@ -204,7 +204,7 @@ Hardware-specific rules live in [Hardware collection](HARDWARE.md). Security bou
 
 ## Native Linux filesystem ownership
 
-On Linux, the user-launchable application has one authoritative executable path: `/Programs/system-monitor`. `/Programs` is the single application namespace for Infiltrator software regardless of whether a program is bundled with InfiltratorOS or installed independently. `/System` is reserved for operating-system infrastructure, and `/System/Commands` is reserved for genuine command helpers. System Monitor therefore creates the common native skeleton when necessary but does not create `/System/Programs` and does not install an executable or compatibility link under `/usr/bin`.
+On Linux, the user-launchable application has one authoritative executable path: `/Programs/System Monitor`. `/Programs` is the single application namespace for Infiltrator software regardless of whether a program is bundled with InfiltratorOS or installed independently. `/System` is reserved for operating-system infrastructure, and `/System/Commands` is reserved for genuine command helpers. System Monitor therefore creates the common native skeleton when necessary but does not create `/System/Programs` and does not install an executable or compatibility link under `/usr/bin`.
 
 ## Extended typography provisioning
 

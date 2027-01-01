@@ -563,19 +563,27 @@ int main(int argc, char **argv)
      * remain owned only by the product that installs them. */
     static const char *native_directories[] = {
         "System/Commands",
-        "System/Libraries",
         "System/Devices",
-        "System/Filesystems",
-        "System/Kernel/Images",
-        "System/Kernel/Modules",
+        "System/Installation",
         "System/Kernel/Firmware",
-        "System/Resources/Calendars",
-        "System/Resources/Clocks",
-        "System/Resources/Fonts",
-        "System/Resources/Locales",
-        "System/Resources/Icons",
-        "System/Resources/Themes",
         "System/Preferences",
+        "System/Libraries/Archives",
+        "System/Libraries/Audio",
+        "System/Libraries/Calendars",
+        "System/Libraries/Clocks",
+        "System/Libraries/Documents",
+        "System/Libraries/Filesystems",
+        "System/Libraries/Images",
+        "System/Libraries/Interface",
+        "System/Libraries/Video",
+        "System/Resources/Fonts",
+        "System/Resources/Icons",
+        "System/Resources/Locales",
+        "System/Resources/Themes",
+        "System/Resources/Manuals/Calendars",
+        "System/Resources/Manuals/Clocks",
+        "System/Resources/Manuals/Filesystems",
+        "System/Resources/Manuals/Programs",
         "Programs",
         "Users",
         "Volumes",
@@ -599,10 +607,10 @@ int main(int argc, char **argv)
                  0644, native_path_profile);
 
     copy_staged("build/system-monitor",
-                "Programs/system-monitor", 0755);
+                "Programs/System Monitor", 0755);
     char staged_application[PATH_MAX];
     stage_path(staged_application, sizeof(staged_application),
-               "Programs/system-monitor");
+               "Programs/System Monitor");
     const char *keep_debug = getenv("LSM_KEEP_DEBUG");
     if (!keep_debug || strcmp(keep_debug, "1") != 0)
         strip_binary_if_available(staged_application);
@@ -640,7 +648,7 @@ int main(int argc, char **argv)
     /* The desktop and package share one canonical icon name. Linux Mint
      * Software Manager also reads the app-install icon owned by this package. */
     copy_staged("support/resources/icons/system-monitor.png",
-                "System/Resources/Icons/system-monitor.png", 0644);
+                "System/Resources/Icons/Programs/System Monitor.png", 0644);
     copy_staged("support/resources/icons/system-monitor.png",
                 "usr/share/icons/hicolor/96x96/apps/system-monitor.png",
                 0644);
@@ -663,7 +671,7 @@ int main(int argc, char **argv)
         "Type=Application\n"
         "Name=System Monitor\n"
         "Comment=Native Linux system and hardware monitor\n"
-        "Exec=/Programs/system-monitor\n"
+        "Exec=\"/Programs/System Monitor\"\n"
         "Icon=system-monitor\n"
         "Terminal=false\n"
         "Categories=System;Monitor;GTK;\n"
@@ -703,11 +711,11 @@ int main(int argc, char **argv)
         "seed=$(mktemp -d)\n"
         "trap 'rm -rf -- \"$seed\"' EXIT\n"
         "tar -xJf /usr/lib/system-monitor/font-seed.tar.xz --no-same-owner -C \"$seed\"\n"
-        "manifest=$(awk 'length($1)==64 && $2 ~ /\\.ttf$/ { print $1 \"  \" $2 }' /usr/lib/system-monitor/ensure-extended-fonts)\n"
+        "manifest=$(/usr/lib/system-monitor/ensure-extended-fonts --installed-manifest)\n"
         "test \"$(printf '%s\\n' \"$manifest\" | wc -l)\" -eq 23\n"
         "(cd \"$seed\" && printf '%s\\n' \"$manifest\" | sha256sum -c - >/dev/null)\n"
         "INFILTRATR_EXTENDED_FONT_SOURCE_DIR=\"$seed\" /usr/lib/system-monitor/ensure-extended-fonts\n"
-        "/Programs/system-monitor --install-capability || "
+        "\"/Programs/System Monitor\" --install-capability || "
         "echo 'Warning: Bluetooth per-device traffic capture is unavailable; "
         "could not apply CAP_NET_RAW.' >&2\n"
         "exit 0\n";

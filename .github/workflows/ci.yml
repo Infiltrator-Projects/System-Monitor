@@ -118,13 +118,13 @@ jobs:
           make -C src/infiltratr-common/resources/temporal -j2 \
             "build/clock-resources/Standard 24-Hour Clock.so" \
             "build/calendar-resources/Historical Thai Buddhist Solar Calendar.so"
-          sudo install -d /System/Resources/Clocks /System/Resources/Calendars
+          sudo install -d /System/Libraries/Clocks /System/Libraries/Calendars
           sudo install -m 0644 \
             "src/infiltratr-common/resources/temporal/build/clock-resources/Standard 24-Hour Clock.so" \
-            /System/Resources/Clocks/
+            /System/Libraries/Clocks/
           sudo install -m 0644 \
             "src/infiltratr-common/resources/temporal/build/calendar-resources/Historical Thai Buddhist Solar Calendar.so" \
-            /System/Resources/Calendars/
+            /System/Libraries/Calendars/
 
       - name: Execute native production qualification
         run: |
@@ -216,14 +216,13 @@ jobs:
           trap 'rm -rf "$tmp"' EXIT
           dpkg-deb -x "$deb" "$tmp/root"
           dpkg-deb -e "$deb" "$tmp/control"
-          test -x "$tmp/root/Programs/system-monitor"
+          test -x "$tmp/root/Programs/System Monitor"
           test ! -e "$tmp/root/usr/bin/system-monitor"
           test -x "$tmp/control/postinst"
-          file "$tmp/root/Programs/system-monitor" | grep -q 'ELF 64-bit'
+          file "$tmp/root/Programs/System Monitor" | grep -q 'ELF 64-bit'
           mkdir "$tmp/fonts"
           tar -xJf "$tmp/root/usr/lib/system-monitor/font-seed.tar.xz" -C "$tmp/fonts"
-          awk 'length($1)==64 && $2 ~ /[.]ttf$/ { print $1 "  " $2 }' \
-            "$tmp/root/usr/lib/system-monitor/ensure-extended-fonts" > "$tmp/fonts.sha256"
+          sh "$tmp/root/usr/lib/system-monitor/ensure-extended-fonts" --installed-manifest > "$tmp/fonts.sha256"
           test "$(wc -l < "$tmp/fonts.sha256")" -eq 23
           (cd "$tmp/fonts" && sha256sum -c "$tmp/fonts.sha256")
           test "$(find "$tmp/fonts" -type f | wc -l)" -eq 23
@@ -294,13 +293,12 @@ jobs:
           sudo unshare -n dpkg --install "$deb"
           test "$(dpkg-query -W -f='${Status}' system-monitor)" = "install ok installed"
           test "$(dpkg-query -W -f='${Version}' system-monitor)" = "$version"
-          test -x /Programs/system-monitor
-          awk 'length($1)==64 && $2 ~ /[.]ttf$/ { print $1 "  " $2 }' \
-            /usr/lib/system-monitor/ensure-extended-fonts > "$RUNNER_TEMP/fonts.sha256"
+          test -x "/Programs/System Monitor"
+          sh /usr/lib/system-monitor/ensure-extended-fonts --installed-manifest > "$RUNNER_TEMP/fonts.sha256"
           test "$(wc -l < "$RUNNER_TEMP/fonts.sha256")" -eq 23
           (cd /System/Resources/Fonts && sha256sum -c "$RUNNER_TEMP/fonts.sha256")
           status=0
-          timeout 8s xvfb-run -a /Programs/system-monitor || status=$?
+          timeout 8s xvfb-run -a "/Programs/System Monitor" || status=$?
           test "$status" -eq 124
           # The installed candidate must survive a rejected download of either
           # pinned archive. The substitute downloader supplies bytes, not a
@@ -332,7 +330,7 @@ jobs:
           exit 1
           DOWNLOADER
           chmod +x "$fixture/bin/curl"
-          sha256sum /Programs/system-monitor > "$fixture/program.sha256"
+          sha256sum "/Programs/System Monitor" > "$fixture/program.sha256"
           for failure in source common; do
             if sudo unshare -n env PATH="$fixture/bin:/usr/bin:/bin" \
                 QUALIFICATION_FAILURE="$failure" QUALIFICATION_FIXTURE="$fixture" \
@@ -364,10 +362,10 @@ jobs:
           test "$(dpkg-query -W -f='${Version}' system-monitor)" = "$version"
           (cd /System/Resources/Fonts && sha256sum -c "$RUNNER_TEMP/fonts.sha256")
           status=0
-          timeout 8s xvfb-run -a /Programs/system-monitor || status=$?
+          timeout 8s xvfb-run -a "/Programs/System Monitor" || status=$?
           test "$status" -eq 124
           sudo dpkg --purge system-monitor
-          test ! -e /Programs/system-monitor
+          test ! -e "/Programs/System Monitor"
           (cd /System/Resources/Fonts && sha256sum -c "$RUNNER_TEMP/fonts.sha256")
           sudo unshare -n dpkg --install "$deb"
           test "$(dpkg-query -W -f='${Status}' system-monitor)" = "install ok installed"
